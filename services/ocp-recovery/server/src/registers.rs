@@ -10,8 +10,9 @@
 use openprot_ocp_recovery_api::command::{RecoveryCommand, Transport};
 use openprot_ocp_recovery_api::regs::{
     ComponentMemorySpace, DeviceReset, DeviceState, DeviceStatus, ForcedRecovery, HwStatus,
-    ImageIndex, ImageSelection, IndirectFifoCtrl, IndirectFifoStatus, ProtCap, RecoveryCtrl,
-    RecoveryImageActivation, RecoveryState, RecoveryStatus, ReportedState, ResetControl,
+    ImageIndex, ImageSelection, IndirectFifoCtrl, IndirectFifoStatus, ProtCap, ProtocolError,
+    RecoveryCtrl, RecoveryImageActivation, RecoveryState, RecoveryStatus, ReportedState,
+    ResetControl,
 };
 
 // ============================================================================
@@ -117,6 +118,32 @@ impl RecoveryInterface {
     }
 }
 
+/// Writers for the register values. Through these writers `dispatch` stores
+/// the writes of the Recovery Agent and sets the protocol error of a
+/// refused access. The writers stay inside the crate, so the recovery flow and
+/// the transport server change a register only through the public setters.
+impl RecoveryInterface {
+    pub(crate) fn device_status_mut(&mut self) -> &mut DeviceStatus {
+        &mut self.device_status
+    }
+
+    pub(crate) fn device_reset_mut(&mut self) -> &mut DeviceReset {
+        &mut self.device_reset
+    }
+
+    pub(crate) fn recovery_ctrl_mut(&mut self) -> &mut RecoveryCtrl {
+        &mut self.recovery_ctrl
+    }
+
+    pub(crate) fn fifo_ctrl_mut(&mut self) -> &mut IndirectFifoCtrl {
+        &mut self.fifo_ctrl
+    }
+
+    pub(crate) fn fifo_status_mut(&mut self) -> &mut IndirectFifoStatus {
+        &mut self.fifo_status
+    }
+}
+
 /// The commands of the Recovery Agent, which the recovery flow takes.
 impl RecoveryInterface {
     /// Takes a pending activation request and clears the activation byte.
@@ -164,6 +191,22 @@ impl RecoveryInterface {
     }
 }
 
+/// Methods that the transport server calls.
+impl RecoveryInterface {
+    /// Sets [`ProtocolError::CrcError`] for the Recovery Agent to read.
+    /// The transport server calls `set_crc_error` for a write whose
+    /// integrity check failed, because the transport server sees the check
+    /// and `dispatch` sees only the payload. The call replaces an error that
+    /// `dispatch` set earlier and the Recovery Agent has not read yet. The
+    /// next `DEVICE_STATUS` read serves the CRC error and clears the protocol
+    /// error byte. If `dispatch` refuses an access before that read, the
+    /// protocol error of the refusal replaces the CRC error.
+    pub fn set_crc_error(&mut self) {
+        self.device_status
+            .set_protocol_error(ProtocolError::CrcError);
+    }
+}
+
 /// Readers of the register values.
 impl RecoveryInterface {
     /// The capabilities `new` stored from the board values. No setter changes
@@ -195,26 +238,27 @@ impl RecoveryInterface {
         &self.hw_status
     }
 
-    /// A write of the Recovery Agent sets the value, and `take_activation`
-    /// clears the activation byte.
+    /// `dispatch` stores a write of the Recovery Agent as the value, and
+    /// `take_activation` clears the activation byte.
     pub fn recovery_ctrl(&self) -> &RecoveryCtrl {
         &self.recovery_ctrl
     }
 
-    /// A write of the Recovery Agent sets the value, and `take_reset_request`
-    /// clears the reset control byte.
+    /// `dispatch` stores a write of the Recovery Agent as the value, and
+    /// `take_reset_request` clears the reset control byte.
     pub fn device_reset(&self) -> &DeviceReset {
         &self.device_reset
     }
 
-    /// A write of the Recovery Agent sets the value. No method of the recovery
-    /// flow changes the value.
+    /// `dispatch` stores a write of the Recovery Agent as the value. No method
+    /// of the recovery flow changes the value.
     pub fn fifo_ctrl(&self) -> &IndirectFifoCtrl {
         &self.fifo_ctrl
     }
 
-    /// The code region `new` stored from the board values. No setter changes
-    /// the code region.
+    /// The code region `new` stored from the board values. `dispatch` changes
+    /// only the indices, with each reset and each data write of the Recovery
+    /// Agent.
     pub fn fifo_status(&self) -> &IndirectFifoStatus {
         &self.fifo_status
     }
