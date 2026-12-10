@@ -205,6 +205,19 @@ impl RecoveryInterface {
         self.device_status
             .set_protocol_error(ProtocolError::CrcError);
     }
+
+    /// Sets [`ProtocolError::LengthWriteError`] for the Recovery Agent to
+    /// read. The transport server calls `set_length_write_error` when the
+    /// frame length or the length field does not match the payload, because
+    /// `dispatch` sees only the payload. The length write error replaces any
+    /// protocol error that the Recovery Agent has not read yet. `dispatch` or
+    /// [`Self::set_crc_error`] can have set that protocol error. The next
+    /// `DEVICE_STATUS` read serves and clears the protocol error byte, as
+    /// [`Self::set_crc_error`] describes.
+    pub fn set_length_write_error(&mut self) {
+        self.device_status
+            .set_protocol_error(ProtocolError::LengthWriteError);
+    }
 }
 
 /// Readers of the register values.

@@ -206,7 +206,7 @@ fn check_scope(iface: &RecoveryInterface, command: RecoveryCommand) -> Result<()
 /// After the copy into `resp`, a `DEVICE_STATUS` read clears the protocol
 /// error byte, so each later read serves no error until `dispatch` sets the
 /// protocol error of a refusal or the transport server calls
-/// `set_crc_error`.
+/// `set_crc_error` or `set_length_write_error`.
 fn serve_read(
     iface: &mut RecoveryInterface,
     command: RecoveryCommand,
@@ -1411,6 +1411,23 @@ mod tests {
         assert_eq!(
             protocol_error(&mut iface, &mut sink),
             ProtocolError::CrcError
+        );
+        assert_eq!(
+            protocol_error(&mut iface, &mut sink),
+            ProtocolError::NoError
+        );
+    }
+
+    #[test]
+    fn set_length_write_error_makes_the_next_device_status_read_serve_the_length_write_error_and_clear_it(
+    ) {
+        let (mut iface, mut sink) = (iface(), Staging::new());
+
+        iface.set_length_write_error();
+
+        assert_eq!(
+            protocol_error(&mut iface, &mut sink),
+            ProtocolError::LengthWriteError
         );
         assert_eq!(
             protocol_error(&mut iface, &mut sink),

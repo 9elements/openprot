@@ -84,6 +84,33 @@ pub enum Scope {
 /// the SMBus cap of `VENDOR`, as section 9.2 of the spec states.
 const BLOCK_MAX: usize = 255;
 
+/// The largest payload of a register read, taken from the command table.
+/// `DEVICE_ID`, `DEVICE_STATUS` and `HW_STATUS` have the longest payload,
+/// `BLOCK_MAX` bytes: the fixed fields plus vendor data. A transport server
+/// sizes the buffer for `dispatch` from the constant.
+pub const MAX_REGISTER_RESPONSE: usize = largest_register_response(RecoveryCommand::ALL);
+
+/// The largest length that the command table gives a register in `commands`.
+/// A command with a [`Length::Payload`] has no register length, so the command
+/// counts as 0.
+const fn largest_register_response(mut commands: &[RecoveryCommand]) -> usize {
+    let mut largest = 0;
+    while let [command, rest @ ..] = commands {
+        let length = match command.length() {
+            Length::Fixed(len) => len,
+            Length::Range { max, .. } => max,
+            Length::Payload { .. } => 0,
+        };
+        if length > largest {
+            largest = length;
+        }
+        commands = rest;
+    }
+    largest
+}
+
+const _: () = assert!(MAX_REGISTER_RESPONSE == BLOCK_MAX);
+
 // Section 9.2 gives both caps, and a data aperture payload fits in 1 SMBus
 // block.
 const _: () = assert!(crate::SMBUS_MAX_DATA_PAYLOAD <= BLOCK_MAX);
@@ -162,6 +189,25 @@ pub enum RecoveryCommand {
 }
 
 impl RecoveryCommand {
+    /// Every command, in the order of the command bytes. A test checks the list
+    /// against [`RecoveryCommand::try_from`].
+    const ALL: &'static [RecoveryCommand] = &[
+        Self::ProtCap,
+        Self::DeviceId,
+        Self::DeviceStatus,
+        Self::DeviceReset,
+        Self::RecoveryCtrl,
+        Self::RecoveryStatus,
+        Self::HwStatus,
+        Self::IndirectCtrl,
+        Self::IndirectStatus,
+        Self::IndirectData,
+        Self::Vendor,
+        Self::IndirectFifoCtrl,
+        Self::IndirectFifoStatus,
+        Self::IndirectFifoData,
+    ];
+
     /// 1 row per command: the access and the length from section 9.2 of the
     /// spec, the scope from Table 1, and the `PROT_CAP` bit the device checks.
     #[rustfmt::skip]
@@ -344,6 +390,14 @@ mod tests {
             let command = RecoveryCommand::try_from(byte).expect("command in range decodes");
             assert_eq!(command as u8, byte);
         }
+    }
+
+    #[test]
+    fn the_list_of_every_command_holds_each_command_byte_in_order() {
+        let decoded: Vec<RecoveryCommand> = (0..=u8::MAX)
+            .filter_map(|byte| RecoveryCommand::try_from(byte).ok())
+            .collect();
+        assert_eq!(RecoveryCommand::ALL, decoded.as_slice());
     }
 
     #[test]
