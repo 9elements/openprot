@@ -142,7 +142,7 @@ pub struct RequestHeader {
 impl RequestHeader {
     pub const SIZE: usize = 8;
 
-    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+    pub fn to_bytes(self) -> [u8; Self::SIZE] {
         [self.op, self.flags, 0, 0, 0, 0, 0, 0]
     }
 
@@ -200,7 +200,7 @@ impl ResponseHeader {
         ResponseCode::from_u8(self.code).ok_or(WireError::InvalidValue(self.code))
     }
 
-    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+    pub fn to_bytes(self) -> [u8; Self::SIZE] {
         let pl = self.payload_len.to_le_bytes();
         [self.code, self.flags, pl[0], pl[1], 0, 0, 0, 0]
     }
