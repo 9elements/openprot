@@ -95,7 +95,7 @@ pub struct RequestHeader {
 impl RequestHeader {
     pub const SIZE: usize = 8;
 
-    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+    pub fn to_bytes(self) -> [u8; Self::SIZE] {
         let g = self.generation.to_le_bytes();
         [self.op, self.flags, g[0], g[1], 0, 0, 0, 0]
     }
@@ -159,7 +159,7 @@ impl ResponseHeader {
         ResponseCode::from_u8(self.code).unwrap_or(ResponseCode::InternalError)
     }
 
-    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+    pub fn to_bytes(self) -> [u8; Self::SIZE] {
         let g = self.generation.to_le_bytes();
         let pl = self.payload_len.to_le_bytes();
         [self.code, self.flags, g[0], g[1], pl[0], pl[1], 0, 0]
