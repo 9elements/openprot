@@ -1220,6 +1220,28 @@ impl<'c, H: HardwareInterface> I3cController<'c, H, Ready> {
         let (hw, config) = self.parts();
         hw.i3c_enable(config);
     }
+
+    /// Stage `data` as the response to the next private read of the active
+    /// controller, and raise no IBI.
+    ///
+    /// For a protocol where the active controller reads right after the write
+    /// that selects the data, such as OCP Recovery over I3C. The interrupt
+    /// service sets the latch that [`take_target_read_done`] reads once the
+    /// active controller has read the data, and
+    /// [`target_cancel_response`](Self::target_cancel_response) discards data
+    /// that the active controller did not read.
+    ///
+    /// # Errors
+    ///
+    /// `IoError` after a failed recovery left the driver faulted, `Access` when
+    /// this controller is not a target, and `Invalid` for `data` longer than a
+    /// target data command carries.
+    ///
+    /// [`take_target_read_done`]: super::hardware::take_target_read_done
+    pub fn target_stage_read(&mut self, data: &[u8]) -> Result<(), I3cError> {
+        let (hw, config) = self.parts();
+        hw.target_tx_write(config, data)
+    }
 }
 
 // =============================================================================
