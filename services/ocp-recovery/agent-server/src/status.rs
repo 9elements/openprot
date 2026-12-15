@@ -48,7 +48,8 @@ pub(crate) fn repeats_without_access(cause: ErrorCause) -> bool {
         | ErrorCause::ActivationLimit
         | ErrorCause::FifoCtrlReadback
         | ErrorCause::FifoStatus
-        | ErrorCause::RegisterAtActivation => false,
+        | ErrorCause::RegisterAtActivation
+        | ErrorCause::PushWaitLimit => false,
     }
 }
 
@@ -79,6 +80,7 @@ fn cause<E>(error: &SequenceError<E>) -> Option<ErrorCause> {
         SequenceError::NoImageForIndex(_) => ErrorCause::NoImageForIndex,
         SequenceError::ImageSize { .. } => ErrorCause::ImageSize,
         SequenceError::ActivationLimit(_) => ErrorCause::ActivationLimit,
+        SequenceError::PushWaitLimit(_) => ErrorCause::PushWaitLimit,
         SequenceError::Push(
             FifoPushError::CmsMismatch { .. } | FifoPushError::ImageSizeMismatch { .. },
         ) => ErrorCause::FifoCtrlReadback,
@@ -109,6 +111,7 @@ fn register_cause<E>(error: &AgentError<E>) -> ErrorCause {
 
 #[cfg(test)]
 mod tests {
+    use openprot_ocp_recovery_agent::FifoPushWait;
     use openprot_ocp_recovery_api::regs::{
         ComponentMemorySpace, FifoRegionType, ProtocolError, RecoveryImageActivation,
         RecoveryImageIndex,
@@ -151,6 +154,7 @@ mod tests {
                 error: (),
             })),
             SequenceError::Push(FifoPushError::ZeroFifoSize),
+            SequenceError::PushWaitLimit(FifoPushWait::FifoResetPending),
         ] {
             let error_cause = cause(&error).expect("each error of the list maps to an ErrorCause");
             assert!(!repeats_without_access(error_cause), "{error:?}");
@@ -226,6 +230,10 @@ mod tests {
             (
                 SequenceError::ActivationLimit(index),
                 ErrorCause::ActivationLimit,
+            ),
+            (
+                SequenceError::PushWaitLimit(FifoPushWait::FifoNotEmpty),
+                ErrorCause::PushWaitLimit,
             ),
             (
                 SequenceError::Push(FifoPushError::CmsMismatch {

@@ -9,10 +9,11 @@ use openprot_ocp_recovery_api::{Capabilities, RecoveryCommand};
 use super::*;
 use crate::script::{
     access_failed, device_status_no_error, done, ended_with, prot_cap_read, push_and_activate,
-    push_of, until_request, BusFault, ExpectedRegisterAccess, ScriptedDevice, ScriptedStep,
-    StepResult, TestSource, CONTINUE, FURTHER_IMAGE, SCRATCH_BYTES, TEST_BOARD,
+    push_of, push_waits, until_push_wait, until_request, BusFault, ExpectedRegisterAccess,
+    ScriptedDevice, ScriptedStep, StepResult, TestSource, CONTINUE, FURTHER_IMAGE, IMAGE,
+    SCRATCH_BYTES, TEST_BOARD, TEST_MAX_PUSH_WAITS, WAITS_WITHOUT_LIMIT,
 };
-use crate::{AgentError, FifoPushError};
+use crate::{AgentError, FifoPushError, FifoPushWait, MaxPushWaits};
 
 /// The [`AgentStep`] that [`RecoveryAgent::step`] returns for a step of
 /// the sequence that returns `result`.
@@ -61,27 +62,43 @@ fn healthy_device_steps() -> [ScriptedStep; 2] {
 }
 
 /// The image source and the scratch buffer of a test, which a
-/// [`RecoveryAgent`] borrows. `Fixture::default` stores [`FURTHER_IMAGE`] at
-/// image index 0, the index that [`until_request`] requests.
+/// [`RecoveryAgent`] borrows.
 struct Fixture {
     source: TestSource,
     scratch: [u8; SCRATCH_BYTES],
 }
 
 impl Default for Fixture {
+    /// A fixture with [`FURTHER_IMAGE`], whose push writes more than 1
+    /// chunk.
     fn default() -> Self {
-        Self {
-            source: TestSource::new([(0, FURTHER_IMAGE.as_slice())]),
-            scratch: [0; SCRATCH_BYTES],
-        }
+        Self::with_image(&FURTHER_IMAGE)
     }
 }
 
 impl Fixture {
+    /// A fixture with `image` at index 0, the index that
+    /// [`until_request`] requests.
+    fn with_image(image: &[u8]) -> Self {
+        Self {
+            source: TestSource::new([(0, image)]),
+            scratch: [0; SCRATCH_BYTES],
+        }
+    }
+
     /// A `RecoveryAgent` with [`TEST_BOARD`], so each sequence makes the
     /// accesses that the access scripts expect.
     fn agent(&mut self, device: ScriptedDevice) -> RecoveryAgent<'_, ScriptedDevice> {
-        RecoveryAgent::new(device, &self.source, &mut self.scratch, TEST_BOARD)
+        self.agent_on(device, TEST_BOARD)
+    }
+
+    /// A `RecoveryAgent` for a test that changes a field of [`TEST_BOARD`].
+    fn agent_on(
+        &mut self,
+        device: ScriptedDevice,
+        board: BoardParameters,
+    ) -> RecoveryAgent<'_, ScriptedDevice> {
+        RecoveryAgent::new(device, &self.source, &mut self.scratch, board)
     }
 }
 
@@ -261,6 +278,48 @@ fn a_failed_access_that_the_next_step_repeats_sets_the_status_to_repeating() {
     // The repeated `PROT_CAP` read succeeds, and the status is `Running`
     // again.
     assert_eq!(agent.step(), agent_step(&CONTINUE));
+    assert_eq!(agent.sequence_status(), Some(&SequenceStatus::Running));
+    agent.regs.assert_done();
+}
+
+#[test]
+fn a_board_with_max_push_waits_ends_the_sequence_with_push_wait_limit() {
+    // `until_push_wait` scripts the push of `IMAGE`.
+    let mut fixture = Fixture::with_image(&IMAGE);
+    let board = BoardParameters {
+        max_push_waits: Some(MaxPushWaits::new(TEST_MAX_PUSH_WAITS)),
+        ..TEST_BOARD
+    };
+    let wait = FifoPushWait::FifoNotEmpty;
+    let limit = SequenceError::PushWaitLimit(wait);
+    let (mut steps, access) = until_push_wait(wait);
+    steps.extend(push_waits(access, wait, TEST_MAX_PUSH_WAITS));
+    steps.push((Some(access()), ended_with(limit)));
+    let mut agent = fixture.agent_on(scripted_device([steps.as_slice()]), board);
+
+    agent.start();
+    step_and_check(&mut agent, &steps);
+
+    assert_eq!(agent.step(), AgentStep::Idle);
+    assert_eq!(
+        agent.sequence_status(),
+        Some(&SequenceStatus::Ended(Err(limit)))
+    );
+    agent.regs.assert_done();
+}
+
+#[test]
+fn a_board_without_max_push_waits_keeps_waiting() {
+    // `until_push_wait` scripts the push of `IMAGE`.
+    let mut fixture = Fixture::with_image(&IMAGE);
+    let wait = FifoPushWait::FifoNotEmpty;
+    let (mut steps, access) = until_push_wait(wait);
+    steps.extend(push_waits(access, wait, WAITS_WITHOUT_LIMIT));
+    let mut agent = fixture.agent(scripted_device([steps.as_slice()]));
+
+    agent.start();
+    step_and_check(&mut agent, &steps);
+
     assert_eq!(agent.sequence_status(), Some(&SequenceStatus::Running));
     agent.regs.assert_done();
 }

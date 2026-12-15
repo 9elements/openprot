@@ -8,22 +8,25 @@
 //! activation count.
 
 use openprot_ocp_recovery_api::regs::{
-    FifoRegionType, ProtCap, RecoveryReason, RecoveryReasonCode, FIFO_ENTRY_BYTES, PROT_CAP_MAGIC,
+    FifoRegionType, ProtCap, RecoveryReason, RecoveryReasonCode, PROT_CAP_MAGIC,
 };
 use openprot_ocp_recovery_api::ResponseError;
 
 use super::*;
 use crate::script::{
-    access_failed, device_status, device_status_no_error, done, ended_with, fifo_size, index,
-    indirect_fifo_status_with, max_transfer_size, prot_cap_read, prot_cap_read_with_time,
-    push_and_activate, push_of, recovery_ctrl_write, recovery_status, until_first_write,
+    access_failed, device_status, device_status_no_error, done, ended_with, fifo_not_empty,
+    fifo_reset_pending, fifo_size, first_read_of, index, indirect_fifo_status_with,
+    max_transfer_size, prot_cap_read, prot_cap_read_with_time, push_and_activate, push_of,
+    push_waits, recovery_ctrl_write, recovery_status, until_first_write, until_push_wait,
     until_request, until_second_prot_cap_read, waiting, BusFault, ExpectedRegisterAccess, FifoFill,
     ScriptedDevice, ScriptedStep, StepResult, TestSource, VecImage, ACTIVATE_BYTE, CMS, CONTINUE,
-    DO_NOT_ACTIVATE_BYTE, FIFO_SIZE_ENTRY_COUNT, FURTHER_IMAGE, IMAGE, MAX_TRANSFER_ENTRY_COUNT,
-    SCRATCH_BYTES, TEST_BOARD, TEST_MAX_ACTIVATION_COUNT, TEST_MAX_RESPONSE_TIME,
+    DO_NOT_ACTIVATE_BYTE, FIFO_SIZE_ENTRY_COUNT, FURTHER_IMAGE, IMAGE, IMAGE_ENTRY_COUNT,
+    MAX_TRANSFER_ENTRY_COUNT, SCRATCH_BYTES, TEST_BOARD, TEST_MAX_ACTIVATION_COUNT,
+    TEST_MAX_PUSH_WAITS, TEST_MAX_RESPONSE_TIME, WAITS_WITHOUT_LIMIT,
 };
 
 mod further_images;
+mod push_wait_limit;
 mod steps;
 
 use steps::*;
@@ -726,6 +729,12 @@ fn display_names_the_cause() {
     assert_eq!(
         limit.to_string(),
         "activation limit reached at the request for index 2"
+    );
+    let push_wait: SequenceError<BusFault> =
+        SequenceError::PushWaitLimit(FifoPushWait::FifoNotEmpty);
+    assert_eq!(
+        push_wait.to_string(),
+        "push wait limit reached at FifoNotEmpty"
     );
     assert_eq!(
         SequenceError::<BusFault>::SequenceEnded.to_string(),

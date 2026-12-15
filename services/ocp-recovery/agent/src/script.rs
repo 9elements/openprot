@@ -309,6 +309,9 @@ pub const CMS: ComponentMemorySpace = ComponentMemorySpace::new(2);
 /// An image of 1 entry.
 pub const IMAGE: [u8; FIFO_ENTRY_BYTES as usize] = [1, 2, 3, 4];
 
+/// The FIFO entries of [`IMAGE`].
+pub const IMAGE_ENTRY_COUNT: u32 = (IMAGE.len() as u64 / FIFO_ENTRY_BYTES) as u32;
+
 /// The max transfer size the scripted device reports, so the push of
 /// [`IMAGE`] writes 1 chunk.
 pub const MAX_TRANSFER_ENTRY_COUNT: u32 = 1;
@@ -593,6 +596,7 @@ pub const TEST_BOARD: BoardParameters = BoardParameters {
     alignment: ImageSizeAlignment::ENTRY,
     chunk_cap: FifoChunkCap::UsableCapacity,
     max_activation_count: TEST_MAX_ACTIVATION_COUNT,
+    max_push_waits: None,
 };
 
 /// The steps of the push of `image`, the `RECOVERY_CTRL` write with the
@@ -615,4 +619,70 @@ pub fn push_and_activate(image: &[u8]) -> Vec<ScriptedStep> {
         ),
     ]);
     steps
+}
+
+// ========================================================================
+// Push wait limit
+// ========================================================================
+
+/// The push wait limit of the tests, above 1 so that a test tells the
+/// limit from the first wait.
+pub const TEST_MAX_PUSH_WAITS: u32 = 3;
+
+/// The waits of the test without a limit: more than
+/// [`TEST_MAX_PUSH_WAITS`] allows.
+pub const WAITS_WITHOUT_LIMIT: u32 = 2 * TEST_MAX_PUSH_WAITS;
+
+/// The index of the first step of `steps` that reads `command`, so a test
+/// splits the steps of [`push_of`] at a read without counting the steps by
+/// hand.
+pub fn first_read_of(steps: &[ScriptedStep], command: RecoveryCommand) -> usize {
+    steps
+        .iter()
+        .position(|(access, _)| {
+            matches!(access, Some(ExpectedRegisterAccess::Read(read, _)) if *read == command)
+        })
+        .expect("the steps read the command")
+}
+
+/// An `INDIRECT_FIFO_STATUS` read of a FIFO that is not empty.
+pub fn fifo_not_empty() -> ExpectedRegisterAccess {
+    indirect_fifo_status_with(
+        FifoFill::NotEmpty,
+        FifoRegionType::Code,
+        fifo_size(FIFO_SIZE_ENTRY_COUNT),
+        max_transfer_size(MAX_TRANSFER_ENTRY_COUNT),
+    )
+}
+
+/// An `INDIRECT_FIFO_CTRL` readback whose reset byte the Device has not
+/// cleared.
+pub fn fifo_reset_pending() -> ExpectedRegisterAccess {
+    ExpectedRegisterAccess::Read(
+        RecoveryCommand::IndirectFifoCtrl,
+        indirect_fifo_ctrl_bytes(CMS, FifoReset::Reset, IMAGE_ENTRY_COUNT),
+    )
+}
+
+/// `count` steps that read `access` and wait for `wait`.
+pub fn push_waits(
+    access: fn() -> ExpectedRegisterAccess,
+    wait: FifoPushWait,
+    count: u32,
+) -> impl Iterator<Item = ScriptedStep> {
+    (0..count).map(move |_| (Some(access()), waiting(SequenceWait::PushImage(wait))))
+}
+
+/// The steps of a sequence before the first read of the push that can
+/// wait for `wait`, and the access of that read.
+pub fn until_push_wait(wait: FifoPushWait) -> (Vec<ScriptedStep>, fn() -> ExpectedRegisterAccess) {
+    let (command, access): (RecoveryCommand, fn() -> ExpectedRegisterAccess) = match wait {
+        FifoPushWait::FifoResetPending => (RecoveryCommand::IndirectFifoCtrl, fifo_reset_pending),
+        FifoPushWait::FifoNotEmpty => (RecoveryCommand::IndirectFifoStatus, fifo_not_empty),
+    };
+    let push = push_of(&IMAGE);
+    let before = first_read_of(&push, command);
+    let mut steps = until_request();
+    steps.extend(push.into_iter().take(before));
+    (steps, access)
 }

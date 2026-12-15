@@ -111,7 +111,8 @@ fn error_status(cause: ErrorCause) -> BootStatus {
         | ErrorCause::FifoStatus
         | ErrorCause::ScratchTooShort
         | ErrorCause::ImageRead
-        | ErrorCause::RegisterAtActivation => BootStatus::FailedRetriable,
+        | ErrorCause::RegisterAtActivation
+        | ErrorCause::PushWaitLimit => BootStatus::FailedRetriable,
     }
 }
 
@@ -177,6 +178,12 @@ mod tests {
     #[test]
     fn an_error_end_is_retriable() {
         let status = AgentStatus::Ended(EndState::Error(ErrorCause::ImageRead));
+        assert_eq!(boot_status_of(status), BootStatus::FailedRetriable);
+    }
+
+    #[test]
+    fn a_push_wait_limit_end_is_retriable() {
+        let status = AgentStatus::Ended(EndState::Error(ErrorCause::PushWaitLimit));
         assert_eq!(boot_status_of(status), BootStatus::FailedRetriable);
     }
 

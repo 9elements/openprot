@@ -41,8 +41,8 @@ pub use fifo_image_push::{
 pub use recovery_agent::{AgentStep, RecoveryAgent, SequenceStatus};
 pub use recovery_image_source::{ImageLookup, RecoveryImageSource};
 pub use recovery_sequence::{
-    ActivationCount, MaxActivationCount, RecoverySequence, SequenceError, SequenceOutcome,
-    SequenceProgress, SequenceWait, StepError,
+    ActivationCount, MaxActivationCount, MaxPushWaits, RecoverySequence, SequenceError,
+    SequenceOutcome, SequenceProgress, SequenceWait, StepError,
 };
 pub use register_access::RegisterAccess;
 pub use register_reads::{read_device_status, read_prot_cap, read_recovery_status};

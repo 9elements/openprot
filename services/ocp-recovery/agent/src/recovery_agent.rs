@@ -226,14 +226,18 @@ impl<'a, R: RegisterAccess> RecoveryAgent<'a, R> {
     /// the new sequence, and the new sequence pushes each image from the
     /// first byte. `start` makes no register access.
     pub fn start(&mut self) {
+        let mut sequence = RecoverySequence::new(
+            self.source,
+            self.board.cms,
+            self.board.alignment,
+            self.board.chunk_cap,
+            self.board.max_activation_count,
+        );
+        if let Some(limit) = self.board.max_push_waits {
+            sequence = sequence.with_push_wait_limit(limit);
+        }
         self.started = Some(StartedSequence {
-            sequence: RecoverySequence::new(
-                self.source,
-                self.board.cms,
-                self.board.alignment,
-                self.board.chunk_cap,
-                self.board.max_activation_count,
-            ),
+            sequence,
             status: SequenceStatus::Running,
         });
     }

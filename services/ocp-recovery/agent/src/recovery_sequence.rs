@@ -81,6 +81,34 @@ impl MaxActivationCount {
     }
 }
 
+/// The most steps in a row that the push of a [`RecoverySequence`] waits for
+/// the state that a [`FifoPushWait`] names. A sequence without
+/// [`RecoverySequence::with_push_wait_limit`] has no limit, so the push waits
+/// for as long as the caller calls [`RecoverySequence::step`].
+///
+/// Each step of the push that returns [`SequenceWait::PushImage`] adds 1 to
+/// the count of waits, and each other step of the push that succeeds sets the
+/// count back to 0. A failed step keeps the count. With a limit of `n`, `n`
+/// steps in a row return [`SequenceProgress::Waiting`], and the next step
+/// that waits returns [`SequenceError::PushWaitLimit`]. With a limit of 0 the
+/// first step that waits returns the error. The caller waits between steps,
+/// so the wait time that the limit allows is the limit times the wait of the
+/// caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaxPushWaits(u32);
+
+impl MaxPushWaits {
+    /// The limit of `count` steps in a row that wait.
+    pub const fn new(count: u32) -> Self {
+        Self(count)
+    }
+
+    /// The limit as an integer, for a log or an assertion.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
 /// How the sequence ended. A step after the end returns the same
 /// [`SequenceProgress::Done`] and makes no access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,9 +133,10 @@ pub enum SequenceOutcome {
     /// `DEVICE_STATUS` read `BootFailure` or `FatalError`. The push checks
     /// only the protocol error in each `DEVICE_STATUS` read, and a step that
     /// returns [`SequenceWait::WaitForRecoveryStatus`] or
-    /// [`SequenceWait::ImageNotReady`] reads no `DEVICE_STATUS`. A Device
-    /// that fails during the push or during either wait keeps the sequence
-    /// waiting until the deadline that the caller sets.
+    /// [`SequenceWait::ImageNotReady`] reads no `DEVICE_STATUS`. A Device that
+    /// fails during the push or during either wait keeps the sequence waiting
+    /// until the deadline that the caller sets. During the push, the limit that
+    /// [`RecoverySequence::with_push_wait_limit`] sets also ends the wait.
     DeviceFailed {
         /// The failure state of `DEVICE_STATUS`, with the reason code for
         /// `BootFailure`.
@@ -167,11 +196,12 @@ pub enum SequenceWait {
     Activate(ReportedState),
     /// The Device requested the image at the index, and the
     /// [`RecoveryImageSource`] returned [`ImageLookup::NotReady`]. A `NotReady`
-    /// lookup adds no activation, so the sequence sets no limit on the wait
-    /// and leaves a deadline for the image to the caller of `step`. Each
-    /// step of the wait reads only `RECOVERY_STATUS`, so a failure that only
-    /// `DEVICE_STATUS` shows keeps the sequence waiting, as
-    /// [`SequenceOutcome::DeviceFailed`] describes.
+    /// lookup adds no activation, and [`MaxPushWaits`] counts only the waits of
+    /// the push, so the sequence sets no limit on the wait and leaves a
+    /// deadline for the image to the caller of `step`. Each step of the wait
+    /// reads only `RECOVERY_STATUS`, so a failure that only `DEVICE_STATUS`
+    /// shows keeps the sequence waiting, as [`SequenceOutcome::DeviceFailed`]
+    /// describes.
     ImageNotReady(RecoveryImageIndex),
 }
 
@@ -222,6 +252,9 @@ pub enum SequenceError<E> {
     /// The Device requests the image at this index in `RECOVERY_STATUS` after
     /// as many activations as the [`MaxActivationCount`] limit allows.
     ActivationLimit(RecoveryImageIndex),
+    /// The push read the FIFO state that the [`FifoPushWait`] names after as
+    /// many steps in a row that waited as the [`MaxPushWaits`] limit allows.
+    PushWaitLimit(FifoPushWait),
     /// An earlier step ended the sequence. The step that returns
     /// `SequenceEnded` makes no access.
     SequenceEnded,
@@ -261,6 +294,7 @@ impl<E: core::fmt::Display> core::fmt::Display for SequenceError<E> {
                     index.get()
                 )
             }
+            Self::PushWaitLimit(wait) => write!(f, "push wait limit reached at {wait:?}"),
             Self::SequenceEnded => f.write_str("the sequence has ended"),
         }
     }
@@ -358,6 +392,8 @@ impl<E: core::fmt::Debug + core::fmt::Display> core::error::Error for StepError<
 ///
 /// `PushImage` makes the access of `FifoImagePush::step`:
 /// - `FifoPushProgress::Pushed`: `WaitForRecoveryPending`
+/// - `FifoPushProgress::Waiting` after as many waits in a row as `MaxPushWaits`
+///   allows: ends with `PushWaitLimit`
 /// - any other `FifoPushProgress`: keeps the phase and returns the progress
 /// - a `FifoPushError` that ends the push: ends with `Push`
 /// - any other `FifoPushError`: keeps the phase and repeats with `Push`
@@ -433,6 +469,8 @@ enum Phase<'a> {
 /// [`RecoverySequence::step`] makes 1 register access per call and returns
 /// without waiting, so the caller decides how long to wait after
 /// [`SequenceProgress::Waiting`] and when to stop calling `step`.
+/// [`RecoverySequence::with_push_wait_limit`] ends the sequence after a
+/// [`MaxPushWaits`] limit of steps in a row in which the push waits.
 ///
 /// # Examples
 ///
@@ -480,6 +518,10 @@ pub struct RecoverySequence<'a> {
     phase: Phase<'a>,
     activation_count: ActivationCount,
     max_response_time: Option<MaxResponseTime>,
+    push_wait_limit: Option<MaxPushWaits>,
+    /// The steps in a row in which the push waited, as [`MaxPushWaits`]
+    /// counts them.
+    push_waits: u32,
 }
 
 impl<'a> RecoverySequence<'a> {
@@ -544,7 +586,17 @@ impl<'a> RecoverySequence<'a> {
             phase: Phase::ReadProtCap,
             activation_count: ActivationCount::NONE,
             max_response_time: None,
+            push_wait_limit: None,
+            push_waits: 0,
         }
+    }
+
+    /// Limits the steps in a row in which the push waits to `limit`. The
+    /// [`MaxPushWaits`] doc says how the sequence counts the steps and what
+    /// the step after the limit returns.
+    pub fn with_push_wait_limit(mut self, limit: MaxPushWaits) -> Self {
+        self.push_wait_limit = Some(limit);
+        self
     }
 
     // ========================================================================
@@ -562,7 +614,9 @@ impl<'a> RecoverySequence<'a> {
     /// OCP Recovery 1.2 defines the time as "the maximum amount of time an
     /// operation can take". A state that [`SequenceWait`] names can last
     /// across a reset of the Device, so the time sets no deadline for a wait,
-    /// and the caller sets the deadline of each wait.
+    /// and the caller sets the deadline of each wait. For the waits of the
+    /// push, [`RecoverySequence::with_push_wait_limit`] sets a limit in
+    /// steps.
     pub fn max_response_time(&self) -> Option<MaxResponseTime> {
         self.max_response_time
     }
@@ -606,6 +660,9 @@ impl<'a> RecoverySequence<'a> {
     ///   image whose size [`FifoImagePush::new`] refuses.
     /// - [`SequenceError::ActivationLimit`]: the Device requests an image
     ///   after as many activations as the [`MaxActivationCount`] limit allows.
+    /// - [`SequenceError::PushWaitLimit`]: the push waits once more after as
+    ///   many steps in a row that waited as the [`MaxPushWaits`] limit
+    ///   allows.
     /// - [`SequenceError::SequenceEnded`]: an earlier step ended the
     ///   sequence.
     ///
@@ -624,6 +681,9 @@ impl<'a> RecoverySequence<'a> {
     /// or [`SequenceError::ActivationLimit`], a second step would read the
     /// same request and return the same error, because the image for the
     /// index, the image size and the activation count stay the same.
+    ///
+    /// The board sets the limit behind [`SequenceError::PushWaitLimit`] to end
+    /// a push whose FIFO state does not change.
     ///
     /// The section "The Recovery Agent sequence" in
     /// `docs/src/design/ocp-recovery-agent.md` gives the reasons for the
@@ -657,6 +717,7 @@ impl<'a> RecoverySequence<'a> {
             Phase::PushImage(push) => {
                 let result = push.step(regs, scratch);
                 let push_failed = push.has_failed();
+                self.count_push_waits(&result)?;
                 self.apply_push_step(result, push_failed)
             }
             Phase::WaitForRecoveryPending => self.wait_for_recovery_pending(regs),
@@ -831,6 +892,37 @@ impl<'a> RecoverySequence<'a> {
             Ok(push) => Ok(self.advance(Phase::PushImage(push))),
             Err(error) => Err(self.end_with_error(error)),
         }
+    }
+
+    /// Counts the steps in a row in which the push waited, as the
+    /// [`MaxPushWaits`] doc describes, and ends the sequence with
+    /// [`SequenceError::PushWaitLimit`] when `result` waits once more than the
+    /// limit allows. The comparison runs before the addition, so the count
+    /// stays at or below the limit.
+    fn count_push_waits<E>(
+        &mut self,
+        result: &Result<FifoPushProgress, FifoPushError<E>>,
+    ) -> Result<(), StepError<E>> {
+        match result {
+            Ok(FifoPushProgress::Waiting(wait)) => {
+                if self
+                    .push_wait_limit
+                    .is_some_and(|limit| self.push_waits >= limit.get())
+                {
+                    return Err(self.end_with_error(SequenceError::PushWaitLimit(*wait)));
+                }
+                // Without a limit the count saturates, so a push that waits
+                // for longer than `u32::MAX` steps keeps waiting.
+                self.push_waits = self.push_waits.saturating_add(1);
+            }
+            Ok(
+                FifoPushProgress::Continue
+                | FifoPushProgress::ChunkWritten(_)
+                | FifoPushProgress::Pushed,
+            ) => self.push_waits = 0,
+            Err(_) => {}
+        }
+        Ok(())
     }
 
     /// The step that returns [`FifoPushProgress::Pushed`] made the last access

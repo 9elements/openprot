@@ -7,8 +7,6 @@
 
 use super::*;
 
-pub(super) const IMAGE_ENTRY_COUNT: u32 = (IMAGE.len() as u64 / FIFO_ENTRY_BYTES) as u32;
-
 /// An image of 3 bytes, which [`FifoImagePush::new`] refuses because 3
 /// bytes fill no whole FIFO entry.
 pub(super) const PARTIAL_ENTRY_IMAGE: [u8; 3] = [1, 2, 3];

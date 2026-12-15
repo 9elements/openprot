@@ -386,6 +386,7 @@ mod tests {
         alignment: ImageSizeAlignment::ENTRY,
         chunk_cap: FifoChunkCap::FifoSize,
         max_activation_count: MaxActivationCount::new(1),
+        max_push_waits: None,
     };
 
     fn prot_cap(capabilities: Capabilities) -> Access {

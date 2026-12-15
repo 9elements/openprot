@@ -72,6 +72,9 @@ pub enum ErrorCause {
     /// may have applied the activation write and be booting the pushed
     /// image.
     RegisterAtActivation = 12,
+    /// The push waited again after as many waits in a row as the
+    /// `BoardParameters::max_push_waits` limit allows.
+    PushWaitLimit = 13,
 }
 
 /// How the sequence ended.
@@ -350,6 +353,7 @@ mod tests {
             (ErrorCause::ScratchTooShort, 10),
             (ErrorCause::ImageRead, 11),
             (ErrorCause::RegisterAtActivation, 12),
+            (ErrorCause::PushWaitLimit, 13),
         ];
         for (cause, value) in values {
             assert_eq!(cause as u8, value, "{cause:?}");
@@ -417,11 +421,7 @@ mod tests {
             (failed, detail, 0x4),
             (failed, image, RecoveryImageIndex::MAX + 1),
             (repeating, detail, 0),
-            (
-                repeating,
-                detail,
-                ErrorCause::RegisterAtActivation as u8 + 1,
-            ),
+            (repeating, detail, ErrorCause::PushWaitLimit as u8 + 1),
         ];
         for (sent, field, value) in cases {
             let mut bytes = sent;

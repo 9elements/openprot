@@ -72,7 +72,7 @@ device booted:
 | none yet, or no end state | `Booting` |
 | `RecoverySuccessful` in `RECOVERY_STATUS`, or `DeviceHealthy` or `RunningRecoveryImage` in `DEVICE_STATUS` | `Booted` |
 | `RecoveryImageAuthenticationError` in `RECOVERY_STATUS`, `FatalError` in `DEVICE_STATUS`, no image for the requested index, an image size the eRoT refuses, the activation limit | `FailedFatal` |
-| every other failure state in `RECOVERY_STATUS` or `DEVICE_STATUS`, a write that the downstream device refuses, a failed access that ends the sequence | `FailedRetriable` |
+| every other failure state in `RECOVERY_STATUS` or `DEVICE_STATUS`, a write that the downstream device refuses, a failed access that ends the sequence, the push wait limit | `FailedRetriable` |
 | a read that the Recovery Agent repeats: a failed read from the image source, an `INDIRECT_FIFO_CTRL` read back with another CMS or another image size, an `INDIRECT_FIFO_STATUS` with a read-only or unsupported region type or a max transfer size of 0 | `Booting` |
 | an image that the image source cannot serve yet (`ImageLookup::NotReady`) | `Booting` |
 | no sequence after the `Start` response, the repeat limit after failed reads from the image source or a scratch buffer too short for a chunk | `FailedRetriable` |
@@ -151,7 +151,8 @@ stateDiagram-v2
 
 The Recovery Agent starts every transfer, so the eRoT polls. A state
 repeats its read until the register value matches a transition, or until
-a `Held` post or a `Stop` post ends the recovery. A `PROT_CAP` without
+a `Held` post or a `Stop` post ends the recovery. In the push,
+`MaxPushWaits` can also end the repeats. A `PROT_CAP` without
 device status capability (bit 4), push C-image support (bit 7) or FIFO
 CMS support (bit 12) ends the sequence with
 `SequenceError::MissingCapabilities`, because a repeat of the read, with
@@ -288,6 +289,15 @@ pushing until a `Held` post or a `Stop` post, and the orchestrator would
 read `Booting` until then. The eRoT cannot authenticate a register read,
 so a faulty or compromised downstream device can make those requests.
 
+`MaxPushWaits` bounds the steps in a row in which the push waits, for the
+EMPTY bit or for the downstream device to clear the reset byte of
+`INDIRECT_FIFO_CTRL`. Each step of the push that succeeds without a wait
+sets the count back to 0. The board configuration sets a value or no
+limit. Without a value, the eRoT keeps waiting until a `Held` post or a `Stop`
+post. With a value, the eRoT reports the push wait limit at the next wait
+after the limit and ends the sequence, and the orchestrator reads
+`FailedRetriable`.
+
 A downstream device that boots from several images returns to
 `RecoveryMode` after an activation and reports the next recovery image
 index in `RECOVERY_STATUS`. The transition from
@@ -335,6 +345,7 @@ component memory space and sets the defaults below for
 | Image whose size is not the multiple | refuse before the first write | pad the last chunk with zero bytes |
 | Chunk cap at the FIFO size minus 1 entry (`FifoChunkCap`) | on | off |
 | Limit on the activations in 1 boot cycle (`MaxActivationCount`) | 4: the 3 images of a Caliptra streaming boot and 1 repeated request | a count of activations |
+| Limit on the steps in a row in which the push waits (`MaxPushWaits`) | none: the push waits until a `Held` post or a `Stop` post | a count of steps |
 
 ## Deviations from the spec
 
@@ -360,13 +371,15 @@ spec:
   Caliptra core only when the FIFO holds 64 entries or at the
   activation. With the chunk cap on, the FIFO then stays at 63 entries
   after the first chunk, and the eRoT waits for the EMPTY bit until a
-  `Held` post or a `Stop` post. No test ran a push with chunks of 63
-  entries, and the settings for a Caliptra subsystem on this page follow
-  the RTL.
+  `Held` post, a `Stop` post or the push wait limit of a board that sets
+  `MaxPushWaits`. No test ran a push with chunks of 63 entries, and the
+  settings for a Caliptra subsystem on this page follow the RTL.
 - What does the orchestrator do with a report that arrives after the
   `Stop` post of the same boot cycle?
 - What ends the polls of the Recovery Agent after a lost `Stop` post?
-  `MaxActivationCount` bounds the pushes, and no limit bounds the polls.
+  `MaxActivationCount` bounds the pushes, and `MaxPushWaits` bounds the
+  polls of the push on a board that sets a value. No limit bounds the
+  other polls.
 - Which `BootStatus` does a `PROT_CAP` without device status capability,
   push C-image support or FIFO CMS support report? `RecoverySequence` ends
   with `MissingCapabilities`. `FailedRetriable` fits when a reset of the
