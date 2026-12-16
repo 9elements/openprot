@@ -62,7 +62,6 @@ fn build_config() -> Result<I3cConfig, &'static str> {
 }
 
 /// The registers that say what the target is doing, logged once around a cancel.
-#[allow(dead_code)]
 fn dump(when: &str, handled: u32) {
     // SAFETY: read-only access to the registers of I3C bus 2.
     let regs = unsafe { &*ast1060_pac::I3c2::ptr() };
@@ -127,6 +126,7 @@ fn run() -> Result<(), &'static str> {
     let mut handled = 0u32;
     // Idle spins since a frame was staged and not read; `None` for no frame.
     let mut staged_for: Option<u32> = None;
+    let mut resumed = 0u32;
     loop {
         let Some(item) = work.dequeue() else {
             core::hint::spin_loop();
@@ -141,6 +141,18 @@ fn run() -> Result<(), &'static str> {
                     staged_for = None;
                 } else {
                     staged_for = Some(spins + 1);
+                }
+            }
+            // The engine halts after a transfer it could not finish (a read
+            // that arrives while the response is being cancelled). It stays
+            // off the bus until software resumes it.
+            if idle % 100 == 0 {
+                // SAFETY: the registers of I3C bus 2, written from the main thread.
+                let regs = unsafe { &*ast1060_pac::I3c2::ptr() };
+                if (regs.i3cd054().read().bits() >> 8) & 0x3f == 0x06 {
+                    regs.i3cd000().modify(|_, w| w.i3cresume().set_bit());
+                    resumed += 1;
+                    pw_log::info!("RESUME #{}", resumed as u32);
                 }
             }
             if idle % 2_600_000 == 0 {
@@ -181,16 +193,24 @@ fn run() -> Result<(), &'static str> {
                             restore_events();
                         }
                         _ => {
-                            let _ = ctrl.target_cancel_response();
+                            let result = ctrl.target_cancel_response();
+                            let failed = u32::from(result.is_err());
+                            pw_log::info!("CANCEL failed={}", failed as u32);
+                            dump("after cancel", handled);
                         }
                     }
                 }
-                if op == 8 {
-                    // A slow Device: the response is staged a few ms after the write.
-                    for _ in 0..4_000u32 {
+                // Op 8: the 2 bytes after the op code are a delay in spins before
+                // the response of 16 bytes is staged, as a Device that takes
+                // that long to serve a write.
+                let n = if op == 8 {
+                    for _ in 0..n {
                         core::hint::spin_loop();
                     }
-                }
+                    16
+                } else {
+                    n
+                };
                 if (op == 1 || op == 3 || op == 8) && n <= MAX_FRAME {
                     // SAFETY: only this thread touches FRAME.
                     let frame = unsafe { &mut *(&raw mut FRAME) };

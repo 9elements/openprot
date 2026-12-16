@@ -145,6 +145,9 @@ fn run() -> Result<(), &'static str> {
                 logged = counts;
             }
             core::hint::spin_loop();
+            // A halted engine NACKs every transfer, so no write could wake the
+            // loop to resume it.
+            let _ = bus.controller().target_resume_if_halted();
             continue;
         };
         idle_passes = 0;

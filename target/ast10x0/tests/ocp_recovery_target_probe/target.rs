@@ -284,6 +284,7 @@ fn step_stats(ctrl: &mut Controller<'_>) {
 
 /// How long the target stays silent after a cancel: write attempts every
 /// millisecond until one is accepted.
+#[allow(dead_code)]
 #[inline(never)]
 fn step_recovery(ctrl: &mut Controller<'_>) {
     say!("step R: time until the target answers again after a cancel");
@@ -316,14 +317,59 @@ fn step_recovery(ctrl: &mut Controller<'_>) {
     }
 }
 
-/// A read that arrives before a slow Device has staged its response (a block
-/// read with a repeated start), then write attempts every millisecond until one
-/// is accepted.
+/// A block read with a repeated start against a target that stages its
+/// response `delay` spins (about 0.77 us each) after the write. Then write
+/// attempts every millisecond until one is accepted.
+#[allow(dead_code)]
 #[inline(never)]
 fn step_early_read(ctrl: &mut Controller<'_>) {
-    say!("step E: early read after a repeated start, then time until the target answers");
-    for round in 0..3u32 {
-        let mut select = [8u8, 16, 0];
+    say!("step E: early read after a repeated start; the target stages after a delay");
+    for delay in [0u16, 13, 26, 52, 104, 260, 1300] {
+        for round in 0..2u32 {
+            let mut select = [8u8, delay as u8, (delay >> 8) as u8];
+            let sr = match ctrl.priv_write_read(KNOWN_PID, &mut select, &mut rx()[..16]) {
+                Ok(len) => Ok(len),
+                Err(error) => Err(error_code(&error)),
+            };
+            let start = cycles();
+            let mut attempts = 0u32;
+            let last = loop {
+                spin_us(1_000);
+                attempts += 1;
+                let result = command(ctrl, 1, 16);
+                if result.is_ok() || attempts >= 1000 {
+                    break result;
+                }
+            };
+            let accepted_ms = cycles().wrapping_sub(start) / (CYCLES_PER_US * 1000);
+            spin_us(5_000);
+            let read = read_pattern(ctrl, 16);
+            say!(
+                "EARLY delay={}spins #{} sr={:?} accepted_after_ms={} last={:?} read={:?}",
+                delay,
+                round,
+                sr,
+                accepted_ms,
+                last,
+                read
+            );
+            // Let a frame that was staged and not read expire.
+            spin_us(300_000);
+        }
+    }
+}
+
+/// A frame staged and not read, then a write that makes the target cancel it
+/// and stage another (op 3) with a read right behind the write, so that the
+/// read arrives while the target cancels. Then write attempts every
+/// millisecond until one is accepted.
+#[inline(never)]
+fn step_cancel_overlap(ctrl: &mut Controller<'_>) {
+    say!("step O: a read right behind a write that cancels an unread frame");
+    for round in 0..4u32 {
+        let _ = command(ctrl, 1, 16);
+        spin_us(2_000);
+        let mut select = [3u8, 16, 0];
         let sr = match ctrl.priv_write_read(KNOWN_PID, &mut select, &mut rx()[..16]) {
             Ok(len) => Ok(len),
             Err(error) => Err(error_code(&error)),
@@ -339,18 +385,23 @@ fn step_early_read(ctrl: &mut Controller<'_>) {
             }
         };
         let accepted_ms = cycles().wrapping_sub(start) / (CYCLES_PER_US * 1000);
-        spin_us(2_000);
+        spin_us(5_000);
         let read = read_pattern(ctrl, 16);
+        // Frames staged and not read expire after 100 ms; then a fresh block read.
+        spin_us(250_000);
+        let stage_again = command(ctrl, 1, 16);
+        spin_us(3_000);
+        let read_again = read_pattern(ctrl, 16);
         say!(
-            "EARLY #{} sr={:?} accepted_after_attempts={} elapsed_ms={} last={:?} read={:?}",
+            "OVERLAP #{} sr={:?} accepted_after_ms={} last={:?} read={:?} later stage={:?} read={:?}",
             round,
             sr,
-            attempts,
             accepted_ms,
             last,
-            read
+            read,
+            stage_again,
+            read_again
         );
-        // Let a frame that was staged and not read expire.
         spin_us(300_000);
     }
 }
@@ -432,8 +483,7 @@ fn run() -> Result<(), &'static str> {
 
     assign_address(&mut ctrl)?;
     spin_us(200_000);
-    step_early_read(&mut ctrl);
-    step_recovery(&mut ctrl);
+    step_cancel_overlap(&mut ctrl);
     let _ = VARIANT;
     Ok(())
 }

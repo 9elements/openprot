@@ -1244,6 +1244,27 @@ impl<'c, H: HardwareInterface> I3cController<'c, H, Ready> {
         hw.target_cancel_pending(config)
     }
 
+    /// Resume a target engine that halted.
+    ///
+    /// The engine halts when it cannot finish a transfer, for example a read
+    /// that arrives while `target_cancel_response` has the target off the bus,
+    /// and it then stays off the bus: it NACKs every transfer, so no write
+    /// reaches the serving loop and nothing else resumes it. A serving loop
+    /// calls this between frames. It does nothing while the engine is not
+    /// halted.
+    ///
+    /// # Errors
+    ///
+    /// `Timeout` if the engine did not leave the halt state, `Access` when
+    /// this controller is not a target.
+    pub fn target_resume_if_halted(&mut self) -> Result<(), I3cError> {
+        let (hw, config) = self.parts();
+        if !config.is_secondary {
+            return Err(I3cError::Access);
+        }
+        hw.exit_halt(config)
+    }
+
     /// Take this target off the bus: the engine stops answering and receiving.
     pub fn target_disable(&mut self) {
         let (hw, config) = self.parts();
