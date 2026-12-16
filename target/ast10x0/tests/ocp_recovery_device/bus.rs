@@ -18,6 +18,9 @@ pub struct TargetBus<'ctrl, 'c> {
     /// `stage_private_read` sets the flag. A read of the frame or a discard
     /// clears the flag.
     staged: bool,
+    /// The number of `target_cancel_response` calls that returned `Ok`, for
+    /// the bench log. The count wraps at `u32::MAX`.
+    cancels: u32,
 }
 
 impl<'ctrl, 'c> TargetBus<'ctrl, 'c> {
@@ -27,7 +30,14 @@ impl<'ctrl, 'c> TargetBus<'ctrl, 'c> {
         Self {
             ctrl,
             staged: false,
+            cancels: 0,
         }
+    }
+
+    /// The count of `target_cancel_response` calls that returned `Ok`, which
+    /// the serving loop copies into `BenchCounts` for the bench log.
+    pub fn cancels(&self) -> u32 {
+        self.cancels
     }
 
     /// The I3C controller the bus stages through, for the calls of the
@@ -69,6 +79,7 @@ impl I3cTargetBus for TargetBus<'_, '_> {
             // controller did not read.
             self.ctrl.target_cancel_response()?;
             self.staged = false;
+            self.cancels = self.cancels.wrapping_add(1);
         }
         Ok(())
     }

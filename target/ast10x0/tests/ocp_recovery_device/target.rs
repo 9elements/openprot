@@ -31,7 +31,9 @@ use kernel::Kernel;
 use openprot_hal_blocking::i3c_hardware::DynamicAddress;
 use openprot_ocp_recovery_api::regs::{DeviceRecoveryStatus, ReportedState};
 use openprot_ocp_recovery_server::{FlowLoopback, RecoveryDeviceServer, RecoveryFlow};
-use openprot_ocp_recovery_transport_i3c::{serve_private_write, I3cTargetBus, StagedReadSelect};
+use openprot_ocp_recovery_transport_i3c::{
+    serve_private_write, FrameOutcome, I3cTargetBus, StagedReadSelect,
+};
 use target_common::{declare_target, TargetInterface};
 use util_pec::SoftwarePec;
 
@@ -46,6 +48,16 @@ type I3cHw = Ast1060I3c<fn(u32)>;
 /// The time 1 spin-loop hint takes, in ns: the rough figure the `i3c_irq`
 /// target image uses.
 const NS_PER_SPIN: u32 = 100;
+
+/// The quiet time on the bus before the serving loop logs changed
+/// [`BenchCounts`]. The UART write of the log line holds a spin lock that
+/// masks interrupts until the UART sent the line, so the I3C interrupt and a
+/// private write that arrives during the print wait for the print.
+const LOG_QUIET_NS: u32 = 50_000_000;
+
+/// [`LOG_QUIET_NS`] in idle loop passes. A pass takes longer than 1 spin-loop
+/// hint, so the real quiet time is longer than [`LOG_QUIET_NS`].
+const LOG_QUIET_PASSES: u32 = LOG_QUIET_NS / NS_PER_SPIN;
 
 /// The delay hook of the driver. The delay is rough, because
 /// [`NS_PER_SPIN`] is an estimate.
@@ -117,19 +129,36 @@ fn run() -> Result<(), &'static str> {
 
     let mut bus = TargetBus::new(&mut ctrl);
     let mut staged = StagedReadSelect::default();
+    let mut counts = BenchCounts::default();
+    let mut logged = BenchCounts::default();
+    let mut idle_passes: u32 = 0;
     loop {
         let Some(item) = work.dequeue() else {
+            idle_passes = idle_passes.saturating_add(1);
+            counts.cancels = bus.cancels();
+            if idle_passes >= LOG_QUIET_PASSES && counts != logged {
+                pw_log::info!(
+                    "Kept={} Cancels={}",
+                    counts.kept as u32,
+                    counts.cancels as u32
+                );
+                logged = counts;
+            }
             core::hint::spin_loop();
             continue;
         };
+        idle_passes = 0;
         match item {
             IbiWork::TargetMasterWrite { len, data, .. } => {
-                serve_frame(
+                let outcome = serve_frame(
                     &device,
                     &mut bus,
                     &mut staged,
                     data.get(..usize::from(len)).unwrap_or(&[]),
                 );
+                if outcome == Some(FrameOutcome::ReadKept) {
+                    counts.kept = counts.kept.wrapping_add(1);
+                }
                 report_activation(&device, &mut flow);
             }
             IbiWork::TargetDaAssignment => {
@@ -152,29 +181,45 @@ fn run() -> Result<(), &'static str> {
     }
 }
 
+/// The counts the serving loop logs for a bench run. Both counts wrap at
+/// `u32::MAX`.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct BenchCounts {
+    /// Read selects for which `serve_private_write` kept the staged frame,
+    /// from [`FrameOutcome::ReadKept`].
+    kept: u32,
+    /// Calls to `target_cancel_response` that returned `Ok`, from
+    /// [`TargetBus::cancels`].
+    cancels: u32,
+}
+
 /// Serves 1 private write of the Recovery Agent. `serve_frame` drops a frame
-/// that arrives before the target holds a dynamic address.
+/// that arrives before the target holds a dynamic address and returns `None`
+/// for a dropped frame and for a failed bus call.
 fn serve_frame(
     device: &RefCell<RecoveryDeviceServer<SliceStaging>>,
     bus: &mut TargetBus<'_, '_>,
     staged: &mut StagedReadSelect,
     frame: &[u8],
-) {
+) -> Option<FrameOutcome> {
     let Some(address) = bus
         .controller()
         .target_dynamic_address()
         .and_then(|address| DynamicAddress::try_from(address).ok())
     else {
         pw_log::error!("Private write before a dynamic address: the target drops it");
-        return;
+        return None;
     };
     let Ok(mut device) = device.try_borrow_mut() else {
         pw_log::error!("Recovery flow holds the server: the target drops the write");
-        return;
+        return None;
     };
-    if serve_private_write(&mut device, bus, staged, &SoftwarePec, address, frame).is_err() {
+    let Ok(outcome) = serve_private_write(&mut device, bus, staged, &SoftwarePec, address, frame)
+    else {
         pw_log::error!("I3C target driver refused the staging or the discard");
-    }
+        return None;
+    };
+    Some(outcome)
 }
 
 /// Logs an activation the Recovery Agent wrote to `RECOVERY_CTRL`, with the
