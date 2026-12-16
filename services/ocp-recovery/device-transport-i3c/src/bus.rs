@@ -17,7 +17,8 @@ pub const MIN_MAX_WRITE_LENGTH: usize = 68;
 /// returns the staged frame and consumes it, and a private read with no frame
 /// staged gets a NACK. `serve_private_write` cannot see a private read, so
 /// [`Self::discard_staged_private_read`] removes a frame that no private read
-/// consumed.
+/// consumed. [`Self::has_unread_private_read`] tells `serve_private_write`
+/// whether a repeated read select can keep the staged frame.
 pub trait I3cTargetBus {
     /// The error of the driver, for example a full transmit queue.
     type Error;
@@ -52,4 +53,16 @@ pub trait I3cTargetBus {
     ///
     /// Returns [`Self::Error`] when the driver cannot clear the frame.
     fn discard_staged_private_read(&mut self) -> Result<(), Self::Error>;
+
+    /// Whether the frame that [`Self::stage_private_read`] staged last is
+    /// still waiting for the private read. `&mut self` lets the driver take a
+    /// latch of the interrupt service that records the private read.
+    ///
+    /// A driver that cannot see the private read returns `false`, so
+    /// `serve_private_write` discards the frame and stages a new frame for
+    /// each read select. A driver that sees only a private read that ends
+    /// without an error status returns `true` for a frame whose private read
+    /// ended early with an error status, as
+    /// [`FrameOutcome::ReadKept`](crate::FrameOutcome::ReadKept) describes.
+    fn has_unread_private_read(&mut self) -> bool;
 }

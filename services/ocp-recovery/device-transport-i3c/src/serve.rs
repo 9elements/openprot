@@ -32,6 +32,18 @@ pub enum FrameOutcome {
         /// field and the PEC.
         payload_len: usize,
     },
+    /// The private write repeated the read select of the staged response
+    /// frame while the bus still held the staged response frame unread, so
+    /// `serve_private_write` kept the staged response frame and called neither
+    /// `dispatch_write` nor `dispatch_read`. The kept frame holds the
+    /// register value from the first read select, also where the recovery
+    /// flow wrote the register since, as for `DEVICE_STATUS` or
+    /// `RECOVERY_STATUS`. For `DEVICE_STATUS`, the kept frame holds the
+    /// protocol error that the first `dispatch_read` cleared in the register
+    /// file. [`I3cTargetBus::has_unread_private_read`] can return `true` for a
+    /// frame that the controller read in part, and `serve_private_write` then
+    /// keeps that frame.
+    ReadKept,
     /// The frame was a read select and `serve_private_write` staged no
     /// response, so the next private read gets a NACK. Either `dispatch_read`
     /// refused the read and set the protocol error, or `serve_private_write`
@@ -60,6 +72,34 @@ pub enum DiscardCause {
     PecMismatch,
 }
 
+/// The read select whose response frame [`serve_private_write`] staged last,
+/// with the dynamic address the read select arrived on.
+///
+/// The caller holds 1 `StagedReadSelect` per I3C target and passes the same
+/// value to each call of `serve_private_write`. A Recovery Agent that retries
+/// a block read after a NACK of the private read sends the read select again.
+/// `serve_private_write` then keeps the staged frame instead of discarding and
+/// staging the frame again, because the discard can take the target off the
+/// bus while the private read of the retry arrives. When the private read of
+/// the retry consumes the frame before `serve_private_write` serves the retry
+/// write, `serve_private_write` stages a second frame, and the next private
+/// write with another command discards the second frame.
+///
+/// A caller that passes a new `StagedReadSelect` to each call gives
+/// `serve_private_write` no record, so `serve_private_write` discards the
+/// frame and stages a new frame for each read select.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct StagedReadSelect(Option<ReadSelectRecord>);
+
+/// The command and the address of a read select whose frame the bus holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadSelectRecord {
+    command: u8,
+    // The PEC of the staged frame covers the address byte of the private
+    // read, so a read select on a new dynamic address needs a new frame.
+    address: DynamicAddress,
+}
+
 /// Serves 1 private write of the Recovery Agent.
 ///
 /// `frame` holds the bytes of the private write without the address byte, PEC
@@ -70,18 +110,25 @@ pub enum DiscardCause {
 /// payload, and does not cover the read select. The caller passes the address
 /// with each call, because the controller can assign the target a new dynamic
 /// address. `DynamicAddress` refuses the reserved addresses 0x00, 0x7e and
-/// 0x7f.
+/// 0x7f. `staged` records the read select whose response frame the bus holds,
+/// as [`StagedReadSelect`] describes.
 ///
-/// `serve_private_write` first discards the response that an earlier read
-/// select staged and the Recovery Agent did not read, so a private read
-/// returns only the response to the latest read select. Then
 /// `serve_private_write` checks the frame length, the length field of a write
-/// and the PEC, in this order, and discards a frame with a wrong frame length,
-/// length field or PEC, as [`FrameOutcome::Discarded`] and [`DiscardCause`]
+/// and the PEC, in this order. For a read select with a correct PEC that
+/// repeats the command and the address in `staged`, while
+/// [`I3cTargetBus::has_unread_private_read`] reports the staged frame unread,
+/// `serve_private_write` keeps the staged frame, as [`FrameOutcome::ReadKept`]
+/// describes. For any
+/// other frame, `serve_private_write` discards the response that an earlier
+/// read select staged and the Recovery Agent did not read, so a private read
+/// returns only the response to the latest read select. Then
+/// `serve_private_write` discards a frame with a wrong frame length, length
+/// field or PEC, as [`FrameOutcome::Discarded`] and [`DiscardCause`]
 /// describe. For a write with a correct frame length, length field and PEC,
 /// `serve_private_write` calls `dispatch_write` with the payload. For a read
-/// select, `serve_private_write` calls `dispatch_read` and stages the length
-/// field, the payload and the PEC for a non-empty response.
+/// select, `serve_private_write` calls `dispatch_read`, stages the length
+/// field, the payload and the PEC for a non-empty response, and records the
+/// read select in `staged`.
 ///
 /// The check order follows the i3c-core receiver
 /// (`src/recovery/recovery_receiver.sv`), which sets the length write error for
@@ -110,13 +157,14 @@ pub enum DiscardCause {
 /// # Errors
 ///
 /// Returns the [`I3cTargetBus::Error`] of the first bus call that fails. After
-/// a failed discard, `serve_private_write` served no part of the frame and
-/// set no protocol error, so the caller can pass the same frame again. After a
-/// failed staging, `dispatch_read` already served the read select, and the
-/// next private read gets a NACK.
+/// a failed discard, `serve_private_write` served no part of the frame, set
+/// no protocol error and kept `staged`, so the caller can pass the same frame
+/// again. After a failed staging, `dispatch_read` already served the read
+/// select, and the next private read gets a NACK.
 pub fn serve_private_write<S, B, P>(
     device: &mut RecoveryDeviceServer<S>,
     bus: &mut B,
+    staged: &mut StagedReadSelect,
     pec: &P,
     address: DynamicAddress,
     frame: &[u8],
@@ -126,30 +174,31 @@ where
     B: I3cTargetBus,
     P: Pec,
 {
-    bus.discard_staged_private_read()?;
+    let checked = check_frame(frame, pec, address);
 
-    let Some(frame) = Frame::parse(frame) else {
-        device.set_length_write_error();
-        return Ok(FrameOutcome::Discarded(DiscardCause::FrameLength));
-    };
-    // The i3c-core receiver counts the payload bytes against the length field
-    // while the bytes arrive, so a mismatch comes before the PEC comparison.
-    if let PrivateWrite::Write {
-        declared_length,
-        payload,
-        ..
-    } = frame.kind()
-        && declared_length != payload.len()
+    if let Ok(frame) = checked
+        && let PrivateWrite::ReadSelect { command } = frame.kind()
+        && staged.0 == Some(ReadSelectRecord { command, address })
+        && bus.has_unread_private_read()
     {
-        device.set_length_write_error();
-        return Ok(FrameOutcome::Discarded(DiscardCause::LengthFieldMismatch));
+        return Ok(FrameOutcome::ReadKept);
     }
-    let address = u8::from(address);
-    let write_byte = address_byte(address, Direction::Write);
-    if transfer_pec(pec, write_byte, frame.covered()) != frame.received_pec() {
-        device.set_crc_error();
-        return Ok(FrameOutcome::Discarded(DiscardCause::PecMismatch));
-    }
+
+    bus.discard_staged_private_read()?;
+    *staged = StagedReadSelect::default();
+
+    let frame = match checked {
+        Ok(frame) => frame,
+        Err(cause) => {
+            match cause {
+                DiscardCause::FrameLength | DiscardCause::LengthFieldMismatch => {
+                    device.set_length_write_error();
+                }
+                DiscardCause::PecMismatch => device.set_crc_error(),
+            }
+            return Ok(FrameOutcome::Discarded(cause));
+        }
+    };
 
     let transport = Transport::Negotiated(WritePayloadLimit::<B>::VALUE);
     match frame.kind() {
@@ -164,7 +213,7 @@ where
             let Some(payload_len) = device.dispatch_read(command, response.payload_mut()) else {
                 return Ok(FrameOutcome::ReadRefused);
             };
-            let read_byte = address_byte(address, Direction::Read);
+            let read_byte = address_byte(u8::from(address), Direction::Read);
             // `dispatch_read` copies at most `payload_mut().len()` bytes, so
             // `seal` returns `None` only if `dispatch_read` breaks that bound.
             let Some(response_frame) =
@@ -173,9 +222,37 @@ where
                 return Ok(FrameOutcome::ReadRefused);
             };
             bus.stage_private_read(response_frame)?;
+            *staged = StagedReadSelect(Some(ReadSelectRecord { command, address }));
             Ok(FrameOutcome::ReadStaged { payload_len })
         }
     }
+}
+
+/// Checks the frame length, the length field of a write and the PEC, in this
+/// order, and changes no state, so that `serve_private_write` can decide on
+/// the discard before it sets a protocol error.
+fn check_frame<'a, P: Pec>(
+    frame: &'a [u8],
+    pec: &P,
+    address: DynamicAddress,
+) -> Result<Frame<'a>, DiscardCause> {
+    let frame = Frame::parse(frame).ok_or(DiscardCause::FrameLength)?;
+    // The i3c-core receiver counts the payload bytes against the length field
+    // while the bytes arrive, so a mismatch comes before the PEC comparison.
+    if let PrivateWrite::Write {
+        declared_length,
+        payload,
+        ..
+    } = frame.kind()
+        && declared_length != payload.len()
+    {
+        return Err(DiscardCause::LengthFieldMismatch);
+    }
+    let write_byte = address_byte(u8::from(address), Direction::Write);
+    if transfer_pec(pec, write_byte, frame.covered()) != frame.received_pec() {
+        return Err(DiscardCause::PecMismatch);
+    }
+    Ok(frame)
 }
 
 // The minimum leaves room for a payload byte, so the subtraction in

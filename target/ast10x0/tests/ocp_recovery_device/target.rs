@@ -31,7 +31,7 @@ use kernel::Kernel;
 use openprot_hal_blocking::i3c_hardware::DynamicAddress;
 use openprot_ocp_recovery_api::regs::{DeviceRecoveryStatus, ReportedState};
 use openprot_ocp_recovery_server::{FlowLoopback, RecoveryDeviceServer, RecoveryFlow};
-use openprot_ocp_recovery_transport_i3c::{serve_private_write, I3cTargetBus};
+use openprot_ocp_recovery_transport_i3c::{serve_private_write, I3cTargetBus, StagedReadSelect};
 use target_common::{declare_target, TargetInterface};
 use util_pec::SoftwarePec;
 
@@ -116,6 +116,7 @@ fn run() -> Result<(), &'static str> {
     );
 
     let mut bus = TargetBus::new(&mut ctrl);
+    let mut staged = StagedReadSelect::default();
     loop {
         let Some(item) = work.dequeue() else {
             core::hint::spin_loop();
@@ -126,6 +127,7 @@ fn run() -> Result<(), &'static str> {
                 serve_frame(
                     &device,
                     &mut bus,
+                    &mut staged,
                     data.get(..usize::from(len)).unwrap_or(&[]),
                 );
                 report_activation(&device, &mut flow);
@@ -155,6 +157,7 @@ fn run() -> Result<(), &'static str> {
 fn serve_frame(
     device: &RefCell<RecoveryDeviceServer<SliceStaging>>,
     bus: &mut TargetBus<'_, '_>,
+    staged: &mut StagedReadSelect,
     frame: &[u8],
 ) {
     let Some(address) = bus
@@ -169,7 +172,7 @@ fn serve_frame(
         pw_log::error!("Recovery flow holds the server: the target drops the write");
         return;
     };
-    if serve_private_write(&mut device, bus, &SoftwarePec, address, frame).is_err() {
+    if serve_private_write(&mut device, bus, staged, &SoftwarePec, address, frame).is_err() {
         pw_log::error!("I3C target driver refused the staging or the discard");
     }
 }

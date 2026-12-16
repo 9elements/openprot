@@ -8,7 +8,10 @@
 //! the length field and the PEC, and calls `dispatch_write` or `dispatch_read`
 //! of the `RecoveryDeviceServer` from `openprot_ocp_recovery_server` for the
 //! access the frame holds. For a read select, `serve_private_write` also
-//! stages the frame that the next private read returns. The process that owns
+//! stages the frame that the next private read returns. When a read select
+//! repeats the read select of a staged frame that the Recovery Agent did not
+//! read yet, `serve_private_write` keeps the staged frame and calls neither
+//! function. The process that owns
 //! the I3C target runs the loop, takes the interrupt and drains the private
 //! writes from the target, and calls `serve_private_write` once for each
 //! private write.
@@ -35,7 +38,7 @@ pub use bus::{I3cTargetBus, MIN_MAX_WRITE_LENGTH};
 pub use frame::{
     ReadResponseHeader, ReadSelectHeader, WriteHeader, MAX_READ_RESPONSE_FRAME, PEC_SIZE,
 };
-pub use serve::{serve_private_write, DiscardCause, FrameOutcome};
+pub use serve::{serve_private_write, DiscardCause, FrameOutcome, StagedReadSelect};
 
 #[cfg(test)]
 mod tests;

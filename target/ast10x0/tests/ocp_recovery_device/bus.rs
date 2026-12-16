@@ -72,4 +72,14 @@ impl I3cTargetBus for TargetBus<'_, '_> {
         }
         Ok(())
     }
+
+    fn has_unread_private_read(&mut self) -> bool {
+        // The interrupt service sets no latch for a response with an error
+        // status, so a frame whose private read ended with an error stays
+        // recorded as unread, and a repeated read select keeps the frame.
+        if self.staged && self.take_read_done() {
+            self.staged = false;
+        }
+        self.staged
+    }
 }
