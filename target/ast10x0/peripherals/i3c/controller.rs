@@ -672,6 +672,42 @@ impl<'c, H: HardwareInterface> I3cController<'c, H, Ready> {
         hw.priv_xfer(config, pid, &mut msgs)
     }
 
+    /// Issue a private write to `pid` and, after a repeated start and with no
+    /// stop in between, a private read from it. Returns the number of bytes
+    /// received. This is the block read of OCP Recovery over I3C: a private
+    /// write that selects a register, then a private read of its response.
+    pub fn priv_write_read(
+        &mut self,
+        pid: u64,
+        data: &mut [u8],
+        out: &mut [u8],
+    ) -> Result<u32, I3cError> {
+        self.ensure_primary()?;
+        let (hw, config) = self.parts();
+        let write_len = u32::try_from(data.len()).map_err(|_| I3cError::InvalidArgs)?;
+        let read_len = u32::try_from(out.len()).map_err(|_| I3cError::InvalidArgs)?;
+        let mut msgs = [
+            I3cMsg {
+                buf: Some(data),
+                actual_len: write_len,
+                num_xfer: 0,
+                flags: super::constants::I3C_MSG_WRITE,
+                hdr_mode: 0,
+                hdr_cmd_mode: 0,
+            },
+            I3cMsg {
+                buf: Some(out),
+                actual_len: read_len,
+                num_xfer: 0,
+                flags: super::constants::I3C_MSG_READ | super::constants::I3C_MSG_STOP,
+                hdr_mode: 0,
+                hdr_cmd_mode: 0,
+            },
+        ];
+        hw.priv_xfer(config, pid, &mut msgs)?;
+        Ok(msgs[1].actual_len)
+    }
+
     /// Raise a hot-join request from the target side.
     pub fn target_raise_hot_join(&mut self) -> Result<(), I3cError> {
         let (hw, config) = self.parts();

@@ -779,6 +779,10 @@ impl<T> HardwareInterface for T where
         + HardwareTarget
 {
 }
+/// PROBE: the response error status of the last private transfer (0 for none,
+/// 5 for an address NACK), which `priv_xfer` folds into `RespError`.
+pub static LAST_PRIV_XFER_STATUS: AtomicU32 = AtomicU32::new(0);
+
 /// I3C bus 0 interrupt handler - call this from your ISR
 #[inline]
 pub fn i3c_irq_handler() {
@@ -2245,6 +2249,7 @@ impl<Y: FnMut(u32)> HardwareTransfer for Ast1060I3c<Y> {
                 m.actual_len = xfer.cmds.first().map_or(0, |c| c.rx_len);
             }
 
+            LAST_PRIV_XFER_STATUS.store(xfer.ret as u32, Ordering::Relaxed);
             return match xfer.ret {
                 0 => Ok(()),
                 // Completion with a failed response.
@@ -2285,6 +2290,7 @@ impl<Y: FnMut(u32)> HardwareTransfer for Ast1060I3c<Y> {
             }
         }
 
+        LAST_PRIV_XFER_STATUS.store(xfer.ret as u32, Ordering::Relaxed);
         match xfer.ret {
             0 => Ok(()),
             // Completion with a failed response.
