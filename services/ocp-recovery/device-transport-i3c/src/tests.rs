@@ -883,3 +883,5 @@ fn a_read_select_repeated_after_a_chunk_write_stages_a_response_with_the_new_wri
         "the second response holds the write index after the chunk"
     );
 }
+
+mod replay;
