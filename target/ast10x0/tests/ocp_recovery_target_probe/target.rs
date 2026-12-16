@@ -363,6 +363,7 @@ fn step_early_read(ctrl: &mut Controller<'_>) {
 /// and stage another (op 3) with a read right behind the write, so that the
 /// read arrives while the target cancels. Then write attempts every
 /// millisecond until one is accepted.
+#[allow(dead_code)]
 #[inline(never)]
 fn step_cancel_overlap(ctrl: &mut Controller<'_>) {
     say!("step O: a read right behind a write that cancels an unread frame");
@@ -404,6 +405,98 @@ fn step_cancel_overlap(ctrl: &mut Controller<'_>) {
         );
         spin_us(300_000);
     }
+}
+
+/// The cancel race of the Device image with the small target: a frame staged
+/// and not read, then a write that cancels it and stages another (op 3), and a
+/// read `gap` microseconds after that write, as separate transfers. Afterwards,
+/// whether the target accepts a write.
+#[allow(dead_code)]
+#[inline(never)]
+fn step_cancel_race(ctrl: &mut Controller<'_>) {
+    say!("step C: stage, write that cancels and stages, read after a gap");
+    for gap_us in [0u32, 5, 10, 20, 50, 200, 2_000, 12_000] {
+        let _ = command(ctrl, 1, 16);
+        spin_us(500);
+        let write = command(ctrl, 3, 8);
+        spin_us(gap_us);
+        let read = read_pattern(ctrl, 8);
+        let start = cycles();
+        let mut attempts = 0u32;
+        let last = loop {
+            spin_us(1_000);
+            attempts += 1;
+            let result = command(ctrl, 1, 16);
+            if result.is_ok() || attempts >= 300 {
+                break result;
+            }
+        };
+        let accepted_ms = cycles().wrapping_sub(start) / (CYCLES_PER_US * 1000);
+        spin_us(300_000);
+        let fresh_stage = command(ctrl, 1, 16);
+        spin_us(3_000);
+        let fresh_read = read_pattern(ctrl, 16);
+        say!(
+            "RACE gap={}us write={:?} read={:?} accepted_after_ms={} last={:?} fresh stage={:?} read={:?}",
+            gap_us,
+            write,
+            read,
+            accepted_ms,
+            last,
+            fresh_stage,
+            fresh_read
+        );
+    }
+}
+
+/// The cancel race at the pace of the Device image test: no pause between
+/// rounds. Then how long the target needs to accept a write.
+#[inline(never)]
+fn step_hammer(ctrl: &mut Controller<'_>) {
+    say!("step H: 100 rounds of stage, cancel-and-stage, read, with no pause");
+    let (mut write_failed, mut read_ok) = (0u32, 0u32);
+    for _ in 0..100 {
+        let _ = command(ctrl, 1, 16);
+        spin_us(500);
+        if command(ctrl, 3, 8).is_err() {
+            write_failed += 1;
+        }
+        spin_us(20);
+        if read_pattern(ctrl, 8).is_ok() {
+            read_ok += 1;
+        }
+        spin_us(2_000);
+        let _ = read_pattern(ctrl, 8);
+        spin_us(2_000);
+    }
+    // No traffic for a while: does the target come back on its own?
+    spin_us(1_000_000);
+    let after_quiet = command(ctrl, 1, 16);
+    let start = cycles();
+    let mut attempts = 0u32;
+    let last = loop {
+        spin_us(1_000);
+        attempts += 1;
+        let result = command(ctrl, 1, 16);
+        if result.is_ok() || attempts >= 5_000 {
+            break result;
+        }
+    };
+    let accepted_ms = cycles().wrapping_sub(start) / (CYCLES_PER_US * 1000);
+    spin_us(300_000);
+    say!("HAMMER first write after 1 s of quiet: {:?}", after_quiet);
+    let fresh_stage = command(ctrl, 1, 16);
+    spin_us(3_000);
+    let fresh_read = read_pattern(ctrl, 16);
+    say!(
+        "HAMMER write_failed={} read_ok={} accepted_after_ms={} last={:?} fresh stage={:?} read={:?}",
+        write_failed,
+        read_ok,
+        accepted_ms,
+        last,
+        fresh_stage,
+        fresh_read
+    );
 }
 
 /// Q3: what the target does after a cancel, with the next transfers.
@@ -483,7 +576,7 @@ fn run() -> Result<(), &'static str> {
 
     assign_address(&mut ctrl)?;
     spin_us(200_000);
-    step_cancel_overlap(&mut ctrl);
+    step_hammer(&mut ctrl);
     let _ = VARIANT;
     Ok(())
 }

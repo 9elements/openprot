@@ -395,23 +395,20 @@ fn step_sr_recovery(ctrl: &mut Controller<'_>) {
     say!("step R: how long the Device stays silent after a NACKed read after a repeated start");
     for round in 0..3u32 {
         let sr = read_sr_len(ctrl, CMD_PROT_CAP, 18);
-        let start = cycles();
-        let mut attempts = 0u32;
-        let last = loop {
-            spin_us(1_000);
-            attempts += 1;
-            let result = write_select(ctrl, CMD_PROT_CAP);
-            if result.is_ok() || attempts >= 20_000 {
-                break result;
-            }
-        };
-        let accepted_ms = cycles().wrapping_sub(start) / (CYCLES_PER_US * 1000);
+        // The Recovery Agent retries the whole block read after the NACK.
+        spin_us(300);
+        let retry = read_sr_len(ctrl, CMD_PROT_CAP, 18);
+        // No traffic for a second: does the Device come back on its own?
+        spin_us(1_000_000);
+        let after_quiet = write_select(ctrl, CMD_PROT_CAP);
         spin_us(5_000);
         let read = read_only_len(ctrl, 18);
+        let (attempts, accepted_ms, last) = (0u32, 0u32, after_quiet);
         say!(
-            "SR_RECOVERY #{} sr={:?} accepted_after_attempts={} elapsed_ms={} last={:?} read={:?}",
+            "SR_RECOVERY #{} sr={:?} retry_sr={:?} accepted_after_attempts={} elapsed_ms={} last={:?} read={:?}",
             round,
             sr,
+            retry,
             attempts,
             accepted_ms,
             last,
@@ -459,6 +456,15 @@ fn step_cancel_race(ctrl: &mut Controller<'_>) {
             let _ = read_only_len(ctrl, 32);
             spin_us(2_000);
         }
+        spin_us(1_000_000);
+        let quiet_write = write_select(ctrl, CMD_PROT_CAP);
+        spin_us(5_000);
+        let quiet_read = read_only_len(ctrl, 18);
+        say!(
+            "CANCEL_RACE after 1 s of quiet: write={:?} read={:?}",
+            quiet_write,
+            quiet_read
+        );
         say!(
             "CANCEL_RACE gap={}us new_frame={} old_frame={} nack={} other={}",
             gap_us,

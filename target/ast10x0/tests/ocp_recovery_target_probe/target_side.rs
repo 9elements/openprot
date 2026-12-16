@@ -150,6 +150,19 @@ fn run() -> Result<(), &'static str> {
                 // SAFETY: the registers of I3C bus 2, written from the main thread.
                 let regs = unsafe { &*ast1060_pac::I3c2::ptr() };
                 if (regs.i3cd054().read().bits() >> 8) & 0x3f == 0x06 {
+                    // Drop what the halted transfer left in the queues, then
+                    // resume, as the controller side of the driver does.
+                    regs.i3cd034().write(|w| {
+                        w.tx_buffer_sw_rst()
+                            .set_bit()
+                            .cmd_queue_sw_rst()
+                            .set_bit()
+                            .response_queue_sw_rst()
+                            .set_bit()
+                            .rx_buffer_sw_rst()
+                            .set_bit()
+                    });
+                    while regs.i3cd034().read().bits() != 0 {}
                     regs.i3cd000().modify(|_, w| w.i3cresume().set_bit());
                     resumed += 1;
                     pw_log::info!("RESUME #{}", resumed as u32);
