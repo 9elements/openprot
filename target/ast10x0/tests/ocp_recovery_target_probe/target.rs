@@ -32,6 +32,8 @@ const I3C_BUS: u8 = 2;
 /// PID of the target: the driver derives it from the target configuration.
 const KNOWN_PID: u64 = 0x07ec_a003_2000;
 const DYN_ADDR: u8 = 8;
+/// The cancel variant of the run: 2, 4 or 5 (see `step_variant`).
+const VARIANT: u8 = 5;
 
 const DEMCR: usize = 0xe000_edfc;
 const DWT_CTRL: usize = 0xe000_1000;
@@ -153,6 +155,7 @@ fn assign_address(ctrl: &mut Controller<'_>) -> Result<(), &'static str> {
 }
 
 /// Q1: the largest frame that comes back intact.
+#[allow(dead_code)]
 #[inline(never)]
 fn step_depth(ctrl: &mut Controller<'_>) {
     say!("step 1: frames of increasing length, staged then read back");
@@ -167,6 +170,7 @@ fn step_depth(ctrl: &mut Controller<'_>) {
 
 /// After a cancel, a STOP from the controller's bus recovery, then the next
 /// transfers.
+#[allow(dead_code)]
 #[inline(never)]
 fn step_cancel_then_stop(ctrl: &mut Controller<'_>) {
     say!("step 4: stage, cancel, STOP from recover_bus, stage and read");
@@ -198,7 +202,161 @@ fn step_cancel_then_stop(ctrl: &mut Controller<'_>) {
     }
 }
 
+/// What the target does after the cancel variant `op`: 2 is
+/// `target_cancel_response`, 4 resets the queues without leaving the bus, 5 is
+/// `target_cancel_response` followed by a restore of the event control.
+#[allow(dead_code)]
+#[inline(never)]
+fn step_variant(ctrl: &mut Controller<'_>, op: u8) {
+    say!("step V: stage, cancel variant {}, then stage and read", op);
+    for round in 0..4u32 {
+        let stage = command(ctrl, 1, 16);
+        spin_us(2_000);
+        let cancel = command(ctrl, op, 0);
+        spin_us(2_000);
+        let stage2 = command(ctrl, 1, 16);
+        spin_us(2_000);
+        let read2 = read_pattern(ctrl, 16);
+        say!(
+            "VARIANT {} #{} stage={:?} cancel={:?} stage2={:?} read2={:?}",
+            op,
+            round,
+            stage,
+            cancel,
+            stage2,
+            read2
+        );
+        spin_us(2_000);
+    }
+}
+
+/// Failures of each transfer of a round, for each cancel variant. Variant 6 is
+/// the control: the same transfers with the frame read and no cancel.
+#[allow(dead_code)]
+#[inline(never)]
+fn step_stats(ctrl: &mut Controller<'_>) {
+    say!("step S: 40 rounds of stage, cancel, stage, read for each variant");
+    for op in [6u8, 2, 4, 5, 6] {
+        // Failures at: stage, cancel (or read, for the control), stage again, read.
+        let mut failed_at = [0u32; 4];
+        let mut codes = [0u32; 4];
+        for _ in 0..40 {
+            if let Err(code) = command(ctrl, 1, 16) {
+                failed_at[0] += 1;
+                codes[0] = code;
+            }
+            spin_us(2_000);
+            let second = if op == 6 {
+                read_pattern(ctrl, 16).map(|_| ())
+            } else {
+                command(ctrl, op, 0)
+            };
+            if let Err(code) = second {
+                failed_at[1] += 1;
+                codes[1] = code;
+            }
+            spin_us(2_000);
+            if let Err(code) = command(ctrl, 1, 16) {
+                failed_at[2] += 1;
+                codes[2] = code;
+            }
+            spin_us(2_000);
+            if let Err(code) = read_pattern(ctrl, 16) {
+                failed_at[3] += 1;
+                codes[3] = code;
+            }
+            spin_us(2_000);
+        }
+        say!(
+            "STATS op={} failures stage={} ({}) second={} ({}) stage2={} ({}) read2={} ({})",
+            op,
+            failed_at[0],
+            codes[0],
+            failed_at[1],
+            codes[1],
+            failed_at[2],
+            codes[2],
+            failed_at[3],
+            codes[3]
+        );
+    }
+}
+
+/// How long the target stays silent after a cancel: write attempts every
+/// millisecond until one is accepted.
+#[inline(never)]
+fn step_recovery(ctrl: &mut Controller<'_>) {
+    say!("step R: time until the target answers again after a cancel");
+    for op in [2u8, 4, 2] {
+        let _ = command(ctrl, 1, 16);
+        spin_us(2_000);
+        let cancel = command(ctrl, op, 0);
+        let start = cycles();
+        let mut attempts = 0u32;
+        let last = loop {
+            spin_us(1_000);
+            attempts += 1;
+            let result = command(ctrl, 1, 16);
+            if result.is_ok() || attempts >= 3000 {
+                break result;
+            }
+        };
+        spin_us(2_000);
+        let read = read_pattern(ctrl, 16);
+        say!(
+            "RECOVERY op={} cancel={:?} first_accepted_write_after_attempts={} elapsed_ms={} last={:?} read={:?}",
+            op,
+            cancel,
+            attempts,
+            cycles().wrapping_sub(start) / (CYCLES_PER_US * 1000),
+            last,
+            read
+        );
+        spin_us(20_000);
+    }
+}
+
+/// A read that arrives before a slow Device has staged its response (a block
+/// read with a repeated start), then write attempts every millisecond until one
+/// is accepted.
+#[inline(never)]
+fn step_early_read(ctrl: &mut Controller<'_>) {
+    say!("step E: early read after a repeated start, then time until the target answers");
+    for round in 0..3u32 {
+        let mut select = [8u8, 16, 0];
+        let sr = match ctrl.priv_write_read(KNOWN_PID, &mut select, &mut rx()[..16]) {
+            Ok(len) => Ok(len),
+            Err(error) => Err(error_code(&error)),
+        };
+        let start = cycles();
+        let mut attempts = 0u32;
+        let last = loop {
+            spin_us(1_000);
+            attempts += 1;
+            let result = command(ctrl, 1, 16);
+            if result.is_ok() || attempts >= 3000 {
+                break result;
+            }
+        };
+        let accepted_ms = cycles().wrapping_sub(start) / (CYCLES_PER_US * 1000);
+        spin_us(2_000);
+        let read = read_pattern(ctrl, 16);
+        say!(
+            "EARLY #{} sr={:?} accepted_after_attempts={} elapsed_ms={} last={:?} read={:?}",
+            round,
+            sr,
+            attempts,
+            accepted_ms,
+            last,
+            read
+        );
+        // Let a frame that was staged and not read expire.
+        spin_us(300_000);
+    }
+}
+
 /// Q3: what the target does after a cancel, with the next transfers.
+#[allow(dead_code)]
 #[inline(never)]
 fn step_cancel(ctrl: &mut Controller<'_>) {
     say!("step 2: stage, cancel, then stage and read again");
@@ -274,9 +432,9 @@ fn run() -> Result<(), &'static str> {
 
     assign_address(&mut ctrl)?;
     spin_us(200_000);
-    step_depth(&mut ctrl);
-    step_cancel_then_stop(&mut ctrl);
-    step_cancel(&mut ctrl);
+    step_early_read(&mut ctrl);
+    step_recovery(&mut ctrl);
+    let _ = VARIANT;
     Ok(())
 }
 

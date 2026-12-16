@@ -388,6 +388,39 @@ fn step_sr_rate(ctrl: &mut Controller<'_>) {
     );
 }
 
+/// A read after a repeated start, then write attempts every millisecond until
+/// one is accepted, and a block read to see the Device answer again.
+#[inline(never)]
+fn step_sr_recovery(ctrl: &mut Controller<'_>) {
+    say!("step R: how long the Device stays silent after a NACKed read after a repeated start");
+    for round in 0..3u32 {
+        let sr = read_sr_len(ctrl, CMD_PROT_CAP, 18);
+        let start = cycles();
+        let mut attempts = 0u32;
+        let last = loop {
+            spin_us(1_000);
+            attempts += 1;
+            let result = write_select(ctrl, CMD_PROT_CAP);
+            if result.is_ok() || attempts >= 20_000 {
+                break result;
+            }
+        };
+        let accepted_ms = cycles().wrapping_sub(start) / (CYCLES_PER_US * 1000);
+        spin_us(5_000);
+        let read = read_only_len(ctrl, 18);
+        say!(
+            "SR_RECOVERY #{} sr={:?} accepted_after_attempts={} elapsed_ms={} last={:?} read={:?}",
+            round,
+            sr,
+            attempts,
+            accepted_ms,
+            last,
+            read
+        );
+        spin_us(20_000);
+    }
+}
+
 /// A read with nothing staged, before any write.
 #[inline(never)]
 fn step_empty_read(ctrl: &mut Controller<'_>) {
@@ -535,6 +568,7 @@ fn run() -> Result<(), &'static str> {
 
     assign_address(&mut ctrl)?;
     spin_us(200_000);
+    step_sr_recovery(&mut ctrl);
     step_empty_read(&mut ctrl);
     step_diagnose(&mut ctrl);
     if let Err(error) = step_registers(&mut ctrl) {

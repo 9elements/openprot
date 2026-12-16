@@ -15,7 +15,8 @@
 
 use ast10x0_board::{Ast10x0Board, Ast10x0BoardDescriptor};
 use ast10x0_peripherals::i3c::{
-    i3c_ibi_workq_consumer, Ast1060I3c, I3cConfig, I3cController, I3cTargetConfig, IbiWork,
+    i3c_ibi_workq_consumer, take_target_read_done, Ast1060I3c, I3cConfig, I3cController,
+    I3cTargetConfig, IbiWork,
 };
 use ast10x0_peripherals::scu::pinctrl;
 use codegen as _;
@@ -30,6 +31,10 @@ pub struct Target {}
 type I3cHw = Ast1060I3c<fn(u32)>;
 
 const MAX_FRAME: usize = 600;
+
+/// Idle spins (about 1.3 million a second) after which a staged frame that was
+/// not read is cancelled: about 100 ms.
+const EXPIRE_SPINS: u32 = 130_000;
 static mut FRAME: [u8; MAX_FRAME] = [0; MAX_FRAME];
 
 fn yield_delay(ns: u32) {
@@ -56,6 +61,49 @@ fn build_config() -> Result<I3cConfig, &'static str> {
     Ok(config)
 }
 
+/// The registers that say what the target is doing, logged once around a cancel.
+#[allow(dead_code)]
+fn dump(when: &str, handled: u32) {
+    // SAFETY: read-only access to the registers of I3C bus 2.
+    let regs = unsafe { &*ast1060_pac::I3c2::ptr() };
+    pw_log::info!(
+        "REGS {} #{} ctrl={:08x} addr={:08x} evt={:08x} present={:08x} status={:08x} en={:08x} queue={:08x}",
+        when as &str,
+        handled as u32,
+        regs.i3cd000().read().bits() as u32,
+        regs.i3cd004().read().bits() as u32,
+        regs.i3cd038().read().bits() as u32,
+        regs.i3cd054().read().bits() as u32,
+        regs.i3cd03c().read().bits() as u32,
+        regs.i3cd040().read().bits() as u32,
+        regs.i3cd04c().read().bits() as u32
+    );
+}
+
+/// Variant 4: reset the queues with the target left on the bus.
+fn reset_queues_only() {
+    // SAFETY: the registers of I3C bus 2, written from the main thread only.
+    let regs = unsafe { &*ast1060_pac::I3c2::ptr() };
+    regs.i3cd034().write(|w| {
+        w.tx_buffer_sw_rst()
+            .set_bit()
+            .cmd_queue_sw_rst()
+            .set_bit()
+            .response_queue_sw_rst()
+            .set_bit()
+            .rx_buffer_sw_rst()
+            .set_bit()
+    });
+    while regs.i3cd034().read().bits() != 0 {}
+}
+
+/// Variant 5: set the slave event control to what it was before the cancel.
+fn restore_events() {
+    // SAFETY: as above.
+    let regs = unsafe { &*ast1060_pac::I3c2::ptr() };
+    regs.i3cd038().write(|w| unsafe { w.bits(0x0b) });
+}
+
 #[inline(never)]
 fn run() -> Result<(), &'static str> {
     let board = Ast10x0Board::new(Ast10x0BoardDescriptor {
@@ -77,11 +125,24 @@ fn run() -> Result<(), &'static str> {
 
     let mut idle = 0u32;
     let mut handled = 0u32;
+    // Idle spins since a frame was staged and not read; `None` for no frame.
+    let mut staged_for: Option<u32> = None;
     loop {
         let Some(item) = work.dequeue() else {
             core::hint::spin_loop();
             // A status line after 2 s of idle, so logging does not slow a write.
             idle = idle.wrapping_add(1);
+            if let Some(spins) = staged_for {
+                if take_target_read_done(2) {
+                    staged_for = None;
+                } else if spins >= EXPIRE_SPINS {
+                    // The deadline of a staged response: cancel it.
+                    let _ = ctrl.target_cancel_response();
+                    staged_for = None;
+                } else {
+                    staged_for = Some(spins + 1);
+                }
+            }
             if idle % 2_600_000 == 0 {
                 // SAFETY: read-only access to the registers of I3C bus 2.
                 let regs = unsafe { &*ast1060_pac::I3c2::ptr() };
@@ -112,10 +173,25 @@ fn run() -> Result<(), &'static str> {
                     continue;
                 };
                 let n = usize::from(lo) | (usize::from(hi) << 8);
-                if op == 2 || op == 3 {
-                    let _ = ctrl.target_cancel_response();
+                if op == 2 || op == 3 || op == 4 || op == 5 {
+                    match op {
+                        4 => reset_queues_only(),
+                        5 => {
+                            let _ = ctrl.target_cancel_response();
+                            restore_events();
+                        }
+                        _ => {
+                            let _ = ctrl.target_cancel_response();
+                        }
+                    }
                 }
-                if (op == 1 || op == 3) && n <= MAX_FRAME {
+                if op == 8 {
+                    // A slow Device: the response is staged a few ms after the write.
+                    for _ in 0..4_000u32 {
+                        core::hint::spin_loop();
+                    }
+                }
+                if (op == 1 || op == 3 || op == 8) && n <= MAX_FRAME {
                     // SAFETY: only this thread touches FRAME.
                     let frame = unsafe { &mut *(&raw mut FRAME) };
                     for (i, byte) in frame.iter_mut().take(n).enumerate() {
@@ -126,6 +202,9 @@ fn run() -> Result<(), &'static str> {
                         .is_err()
                     {
                         pw_log::error!("target_stage_read refused {} bytes", n as u32);
+                    } else {
+                        let _ = take_target_read_done(2);
+                        staged_for = Some(0);
                     }
                 }
             }
