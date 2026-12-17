@@ -70,7 +70,7 @@ pub use types::{
 pub use hardware::{
     dispatch_i3c_irq, register_i3c_irq_handler, take_target_read_done, Ast1060I3c, HardwareClock,
     HardwareCore, HardwareFifo, HardwareInterface, HardwareRecovery, HardwareTarget,
-    HardwareTransfer, IsrCtx, LAST_PRIV_XFER_STATUS,
+    HardwareTransfer, IsrCtx, LAST_PRIV_XFER_STATUS, LAST_TARGET_RD_RESP,
 };
 
 // Confined-unsafe MMIO façade (runtime bus selection)

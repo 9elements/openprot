@@ -22,6 +22,7 @@ use core::cell::RefCell;
 use ast10x0_board::{Ast10x0Board, Ast10x0BoardDescriptor};
 use ast10x0_peripherals::i3c::{
     i3c_ibi_workq_consumer, Ast1060I3c, I3cConfig, I3cController, I3cTargetConfig, IbiWork,
+    LAST_TARGET_RD_RESP,
 };
 use codegen as _;
 use console_backend as _;
@@ -132,10 +133,33 @@ fn run() -> Result<(), &'static str> {
     let mut counts = BenchCounts::default();
     let mut logged = BenchCounts::default();
     let mut idle_passes: u32 = 0;
+    let mut last_state = [0u32; 4];
     loop {
         let Some(item) = work.dequeue() else {
             idle_passes = idle_passes.saturating_add(1);
             counts.cancels = bus.cancels();
+            if idle_passes >= LOG_QUIET_PASSES {
+                // PROBE: the engine registers, once for each change, after the
+                // same quiet time as the counts.
+                // SAFETY: read-only access to the registers of I3C bus 2.
+                let regs = unsafe { &*ast1060_pac::I3c2::ptr() };
+                let state = [
+                    regs.i3cd000().read().bits(),
+                    regs.i3cd054().read().bits(),
+                    regs.i3cd03c().read().bits(),
+                    LAST_TARGET_RD_RESP.load(core::sync::atomic::Ordering::Relaxed),
+                ];
+                if state != last_state {
+                    pw_log::info!(
+                        "ENGINE ctrl={:08x} present={:08x} status={:08x} last_read_response={:08x}",
+                        state[0] as u32,
+                        state[1] as u32,
+                        state[2] as u32,
+                        state[3] as u32
+                    );
+                    last_state = state;
+                }
+            }
             if idle_passes >= LOG_QUIET_PASSES && counts != logged {
                 pw_log::info!(
                     "Kept={} Cancels={}",

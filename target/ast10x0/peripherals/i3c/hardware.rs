@@ -445,6 +445,7 @@ fn isr_target_responses(regs: &I3cRegisters, events: &IsrEvents, bus: usize) {
         }
 
         if tid == Tid::TargetRdData as usize {
+            LAST_TARGET_RD_RESP.store(resp, Ordering::Relaxed);
             events.target_data_done.complete();
             events.target_read_done.store(true, Ordering::Release);
         }
@@ -779,6 +780,9 @@ impl<T> HardwareInterface for T where
         + HardwareTarget
 {
 }
+/// PROBE: the last response word of a target read, and the one before.
+pub static LAST_TARGET_RD_RESP: AtomicU32 = AtomicU32::new(0);
+
 /// PROBE: the response error status of the last private transfer (0 for none,
 /// 5 for an address NACK), which `priv_xfer` folds into `RespError`.
 pub static LAST_PRIV_XFER_STATUS: AtomicU32 = AtomicU32::new(0);
