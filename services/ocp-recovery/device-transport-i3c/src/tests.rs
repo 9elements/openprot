@@ -155,9 +155,18 @@ struct MockBus {
     calls: Vec<BusCall>,
     stage_fails: bool,
     discard_fails: bool,
+    /// Whether the staged frame waits for the private read, which
+    /// `read_staged` stands in for.
+    unread: bool,
 }
 
 impl MockBus {
+    /// The private read of the Recovery Agent, which consumes the staged
+    /// frame.
+    fn read_staged(&mut self) {
+        self.unread = false;
+    }
+
     fn staged(&self) -> Vec<&[u8]> {
         self.calls
             .iter()
@@ -178,6 +187,7 @@ impl I3cTargetBus for MockBus {
             return Err(MockBusError::Stage);
         }
         self.calls.push(BusCall::Staged(frame.to_vec()));
+        self.unread = true;
         Ok(())
     }
 
@@ -186,7 +196,12 @@ impl I3cTargetBus for MockBus {
             return Err(MockBusError::Discard);
         }
         self.calls.push(BusCall::Discarded);
+        self.unread = false;
         Ok(())
+    }
+
+    fn has_unread_private_read(&mut self) -> bool {
+        self.unread
     }
 }
 
@@ -274,6 +289,7 @@ fn staged_image(sink: &Staging) -> Vec<u8> {
 struct Harness {
     device: Device,
     bus: MockBus,
+    staged: StagedReadSelect,
 }
 
 impl Harness {
@@ -281,6 +297,7 @@ impl Harness {
         Self {
             device,
             bus: MockBus::default(),
+            staged: StagedReadSelect::default(),
         }
     }
 
@@ -289,11 +306,20 @@ impl Harness {
     }
 
     fn serve(&mut self, frame: &[u8]) -> Result<FrameOutcome, MockBusError> {
+        self.serve_at(address(), frame)
+    }
+
+    fn serve_at(
+        &mut self,
+        address: DynamicAddress,
+        frame: &[u8],
+    ) -> Result<FrameOutcome, MockBusError> {
         serve_private_write(
             &mut self.device,
             &mut self.bus,
+            &mut self.staged,
             &SoftwarePec,
-            address(),
+            address,
             frame,
         )
     }
@@ -660,6 +686,25 @@ fn serve_private_write_returns_the_bus_error_of_discard_staged_private_read_and_
 }
 
 #[test]
+fn a_failed_discard_keeps_the_staged_read_select_so_a_repeated_read_select_returns_read_kept() {
+    let mut harness = Harness::fifo();
+    harness
+        .serve(&read_select_frame(RecoveryCommand::ProtCap))
+        .expect("the mock bus stages the `PROT_CAP` response");
+    harness.bus.discard_fails = true;
+
+    let served = harness.serve(&read_select_frame(RecoveryCommand::DeviceStatus));
+
+    assert_eq!(served, Err(MockBusError::Discard));
+    harness.bus.discard_fails = false;
+    assert_eq!(
+        harness.serve(&read_select_frame(RecoveryCommand::ProtCap)),
+        Ok(FrameOutcome::ReadKept),
+        "a cleared record would restage `PROT_CAP` on the repeated read select"
+    );
+}
+
+#[test]
 fn a_device_status_read_select_clears_the_earlier_protocol_error_although_the_staging_fails() {
     let mut harness = Harness {
         bus: MockBus {
@@ -684,6 +729,7 @@ fn a_second_device_status_read_select_stages_no_error_after_the_first_cleared_th
     for _ in 0..2 {
         let served = harness.serve(&read_select_frame(RecoveryCommand::DeviceStatus));
         assert!(matches!(served, Ok(FrameOutcome::ReadStaged { .. })));
+        harness.bus.read_staged();
     }
 
     let staged = harness.bus.staged();
@@ -732,3 +778,110 @@ fn a_device_id_read_select_stages_the_largest_register_response() {
     );
     assert_eq!(&staged[..size_of::<ReadResponseHeader>()], [0xff, 0x00]);
 }
+
+#[test]
+fn a_repeated_device_status_read_select_with_the_frame_unread_returns_read_kept_with_the_first_protocol_error(
+) {
+    let mut harness = Harness::fifo();
+    harness.device.set_crc_error();
+    let frame = read_select_frame(RecoveryCommand::DeviceStatus);
+    let first = harness.serve(&frame);
+    assert!(matches!(first, Ok(FrameOutcome::ReadStaged { .. })));
+    let calls_after_first = harness.bus.calls.clone();
+
+    let served = harness.serve(&frame);
+
+    assert_eq!(served, Ok(FrameOutcome::ReadKept));
+    assert_eq!(
+        harness.bus.calls, calls_after_first,
+        "a kept frame needs no discard and no staging"
+    );
+    assert_eq!(
+        staged_protocol_error(harness.bus.staged()[0]),
+        ProtocolError::CrcError
+    );
+}
+
+#[test]
+fn a_repeated_read_select_on_a_new_dynamic_address_stages_a_response_with_the_new_pec() {
+    const NEW_ADDRESS: u8 = 0x53;
+    // The PEC covers the address byte: the 7-bit address shifted left, with
+    // the R/W# bit at 0.
+    const NEW_WRITE_ADDRESS_BYTE: u8 = NEW_ADDRESS << 1;
+    let new_address =
+        DynamicAddress::try_from(NEW_ADDRESS).expect("NEW_ADDRESS is a valid dynamic address");
+    let mut harness = Harness::fifo();
+    harness
+        .serve(&read_select_frame(RecoveryCommand::ProtCap))
+        .expect("the mock bus stages the `PROT_CAP` response");
+    let frame = frame_with_pec(NEW_WRITE_ADDRESS_BYTE, &[RecoveryCommand::ProtCap as u8]);
+
+    let served = harness.serve_at(new_address, &frame);
+
+    assert!(matches!(served, Ok(FrameOutcome::ReadStaged { .. })));
+    let staged = harness.bus.staged();
+    assert_eq!(staged.len(), 2);
+    assert_ne!(
+        staged[0].last(),
+        staged[1].last(),
+        "the PEC covers the read address byte"
+    );
+}
+
+#[test]
+fn a_failed_discard_before_a_read_select_with_a_wrong_pec_sets_no_crc_error() {
+    let mut harness = Harness {
+        bus: MockBus {
+            discard_fails: true,
+            ..MockBus::default()
+        },
+        ..Harness::fifo()
+    };
+    let frame = with_wrong_pec(read_select_frame(RecoveryCommand::ProtCap));
+
+    let served = harness.serve(&frame);
+
+    assert_eq!(served, Err(MockBusError::Discard));
+    assert_eq!(harness.protocol_error(), ProtocolError::NoProtocolError);
+}
+
+/// The write index of the `INDIRECT_FIFO_STATUS` payload in a staged
+/// response frame.
+fn staged_write_index(staged: &[u8]) -> u32 {
+    let payload = &staged[size_of::<ReadResponseHeader>()..staged.len() - PEC_SIZE];
+    IndirectFifoStatus::try_read_from_bytes(payload)
+        .expect("the staged response holds an `INDIRECT_FIFO_STATUS` of the spec length")
+        .write_index()
+}
+
+#[test]
+fn a_read_select_repeated_after_a_chunk_write_stages_a_response_with_the_new_write_index() {
+    let mut harness = Harness::fifo();
+    harness.announce_image();
+    let frame = read_select_frame(RecoveryCommand::IndirectFifoStatus);
+    let first = harness.serve(&frame);
+    assert!(matches!(first, Ok(FrameOutcome::ReadStaged { .. })));
+    // 4 bytes fill 1 FIFO entry, so the write index moves from 0 to 1.
+    let chunk = write_frame(RecoveryCommand::IndirectFifoData, &[0xde, 0xad, 0xbe, 0xef]);
+    assert_eq!(
+        harness.serve(&chunk),
+        Ok(FrameOutcome::WritePassedToDispatchWrite)
+    );
+
+    let served = harness.serve(&frame);
+
+    assert!(matches!(served, Ok(FrameOutcome::ReadStaged { .. })));
+    let indices: Vec<u32> = harness
+        .bus
+        .staged()
+        .into_iter()
+        .map(staged_write_index)
+        .collect();
+    assert_eq!(
+        indices,
+        [0, 1],
+        "the second response holds the write index after the chunk"
+    );
+}
+
+mod replay;

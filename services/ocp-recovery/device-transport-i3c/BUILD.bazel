@@ -11,6 +11,7 @@ rust_library(
         "src/lib.rs",
         "src/serve.rs",
         "src/tests.rs",
+        "src/tests/replay.rs",
     ],
     crate_name = "openprot_ocp_recovery_transport_i3c",
     edition = "2024",
