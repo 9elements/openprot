@@ -11,11 +11,12 @@ use openprot_ocp_recovery_api::regs::{
 };
 use openprot_ocp_recovery_api::{Capabilities, RecoveryCommand};
 
+use self::decide::Observation;
 use crate::register_access::write_register;
 use crate::{
     read_device_status, read_prot_cap, read_recovery_status, AgentError, FifoChunkCap,
-    FifoImagePush, FifoPushError, FifoPushProgress, FifoPushWait, ImageLookup, ImageSizeAlignment,
-    ImageSizeError, RecoveryImageSource, RegisterAccess,
+    FifoImagePush, FifoPushError, FifoPushWait, ImageSizeAlignment, ImageSizeError,
+    RecoveryImageSource, RegisterAccess,
 };
 
 /// How many activations the Device accepted in this sequence. Before the
@@ -269,7 +270,9 @@ impl<E: core::fmt::Debug + core::fmt::Display> core::error::Error for SequenceEr
 /// The access the next [`RecoverySequence::step`] makes, or the end of the
 /// sequence.
 ///
-/// Each step makes the access of the phase. Each item below opens with a
+/// Each step makes the access of the phase in `RecoverySequence::observe`,
+/// and `RecoverySequence::decide` picks what follows from the observation. Each
+/// item below opens with a
 /// result of the access and names, after the colon, what follows that
 /// result. A phase name means that the step returns
 /// `SequenceProgress::Continue` and moves to that phase. The word "waits"
@@ -311,16 +314,21 @@ impl<E: core::fmt::Debug + core::fmt::Display> core::error::Error for SequenceEr
 /// `WaitForRecoveryStatus` reads `RECOVERY_STATUS`:
 /// - `AwaitingRecoveryImage` after as many activations as
 ///   `MaxActivationCount` allows: ends with `ActivationLimit`
-/// - `AwaitingRecoveryImage` and `ImageLookup::Ready` with a size that
-///   `FifoImagePush::new` takes: `PushImage`
-/// - `AwaitingRecoveryImage` and `ImageLookup::Ready` with a size that
-///   `FifoImagePush::new` refuses: ends with `ImageSize`
-/// - `AwaitingRecoveryImage` and `ImageLookup::NotReady`: waits
-/// - `AwaitingRecoveryImage` and `ImageLookup::UnknownIndex`: ends with
-///   `NoImageForIndex`
+/// - `AwaitingRecoveryImage` below the limit: `SelectImage`, in the same
+///   step
 /// - `RecoverySuccessful` after an activation: `Done` with `Recovered`
 /// - a failure state after an activation: `Done` with `Failed`
 /// - any other state: waits
+///
+/// `SelectImage` makes no register access. The step that reads
+/// `AwaitingRecoveryImage` looks up the image at once, so no step returns
+/// with `SelectImage` as the phase:
+/// - `ImageLookup::Ready` with a size that `FifoImagePush::new` takes:
+///   `PushImage`
+/// - `ImageLookup::Ready` with a size that `FifoImagePush::new` refuses: ends
+///   with `ImageSize`
+/// - `ImageLookup::NotReady`: waits and moves back to `WaitForRecoveryStatus`
+/// - `ImageLookup::UnknownIndex`: ends with `NoImageForIndex`
 ///
 /// `PushImage` makes the access of `FifoImagePush::step`:
 /// - `FifoPushProgress::Pushed`: `WaitForRecoveryPending`
@@ -359,11 +367,12 @@ impl<E: core::fmt::Debug + core::fmt::Display> core::error::Error for SequenceEr
 ///
 /// `EndedWithError` makes no access and returns `SequenceEnded`.
 ///
-/// `ConfirmRecoveryCtrl(ActivateRecoveryImage)` raises the activation count
-/// when the `DEVICE_STATUS` read reports no protocol error, before the step
-/// matches the reported state against the items, so the count includes the
+/// After `ConfirmRecoveryCtrl(ActivateRecoveryImage)`, `decide` raises the
+/// activation count when the `DEVICE_STATUS` read reports no protocol error,
+/// before `decide` matches the reported state against the items, so the count includes the
 /// activation also where the item names `Done` with `DeviceFailed`.
-enum Phase<'a> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
     ReadProtCap,
     ReadDeviceStatus,
     /// Reads `PROT_CAP` again, because the sequence can wait in
@@ -379,7 +388,8 @@ enum Phase<'a> {
     /// Reads only `RECOVERY_STATUS`, so the phase keeps waiting after
     /// `DEVICE_STATUS` changes to `FatalError` or `BootFailure`.
     WaitForRecoveryStatus,
-    PushImage(FifoImagePush<'a>),
+    SelectImage(RecoveryImageIndex),
+    PushImage,
     WaitForRecoveryPending,
     ActivateReadRecoveryStatus,
     ActivateReadDeviceStatus,
@@ -443,7 +453,9 @@ pub struct RecoverySequence<'a> {
     alignment: ImageSizeAlignment,
     cap: FifoChunkCap,
     limit: MaxActivationCount,
-    phase: Phase<'a>,
+    phase: Phase,
+    /// The push that `SelectImage` started. `PushImage` steps this push.
+    push: Option<FifoImagePush<'a>>,
     activation_count: ActivationCount,
     max_response_time: Option<MaxResponseTime>,
 }
@@ -508,6 +520,7 @@ impl<'a> RecoverySequence<'a> {
             cap,
             limit,
             phase: Phase::ReadProtCap,
+            push: None,
             activation_count: ActivationCount::NONE,
             max_response_time: None,
         }
@@ -602,322 +615,75 @@ impl<'a> RecoverySequence<'a> {
         regs: &mut R,
         scratch: &mut [u8],
     ) -> Result<SequenceProgress, SequenceError<R::Error>> {
-        // The match borrows `self.phase`, so the arms copy the
-        // `RecoveryImageActivation` out before a call that takes `&mut self`.
-        match &mut self.phase {
-            Phase::ReadProtCap => {
-                self.check_prot_cap(regs, Self::CAPABILITIES_FOR_STATUS, Phase::ReadDeviceStatus)
-            }
-            Phase::ReadDeviceStatus => self.check_device_state(regs),
-            Phase::ReadProtCapForPush => self.check_prot_cap(
-                regs,
-                Self::CAPABILITIES_FOR_PUSH,
-                Phase::WriteRecoveryCtrl(RecoveryImageActivation::DoNotActivateRecoveryImage),
-            ),
-            Phase::WriteRecoveryCtrl(activation) => {
-                let activation = *activation;
-                self.write_recovery_ctrl(regs, activation)
-            }
-            Phase::ConfirmRecoveryCtrl(activation) => {
-                let activation = *activation;
-                self.confirm_recovery_ctrl(regs, activation)
-            }
-            Phase::WaitForRecoveryStatus => self.wait_for_recovery_status(regs),
-            Phase::PushImage(push) => {
-                let result = push.step(regs, scratch);
-                self.apply_push_step(result)
-            }
-            Phase::WaitForRecoveryPending => self.wait_for_recovery_pending(regs),
-            Phase::ActivateReadRecoveryStatus => self.activate_read_recovery_status(regs),
-            Phase::ActivateReadDeviceStatus => self.activate_read_device_status(regs),
-            Phase::Done(outcome) => Ok(SequenceProgress::Done(*outcome)),
-            Phase::EndedWithError => Err(SequenceError::SequenceEnded),
+        let phase = self.phase;
+        let observation = self.observe(phase, regs, scratch);
+        let mut transition = self.decide(phase, observation);
+        // `SelectImage` makes no register access, so the step looks up the
+        // image in the same call, after `decide` checked the activation
+        // limit.
+        if let Phase::SelectImage(_) = transition.next {
+            let observation = self.observe(transition.next, regs, scratch);
+            transition = self.decide(transition.next, observation);
         }
+        self.phase = transition.next;
+        transition.result
     }
 }
 
 // The first impl block of `RecoverySequence` holds only the public functions.
 impl<'a> RecoverySequence<'a> {
     // ========================================================================
-    // Phase steps
+    // Access of a phase
     // ========================================================================
 
-    fn check_prot_cap<R: RegisterAccess>(
+    /// Makes the access of `phase` and returns the answer. `observe` is the
+    /// only function of the sequence that reads or writes a register or looks
+    /// up an image.
+    fn observe<R: RegisterAccess>(
         &mut self,
+        phase: Phase,
         regs: &mut R,
-        required: Capabilities,
-        next: Phase<'a>,
-    ) -> Result<SequenceProgress, SequenceError<R::Error>> {
-        let cap = read_prot_cap(regs)?;
-        self.max_response_time = Some(cap.max_response_time());
-        let missing = required.difference(cap.capabilities());
-        if !missing.is_empty() {
-            return Err(self.end_with_error(SequenceError::MissingCapabilities(missing)));
-        }
-        Ok(self.advance(next))
-    }
-
-    fn check_device_state<R: RegisterAccess>(
-        &mut self,
-        regs: &mut R,
-    ) -> Result<SequenceProgress, SequenceError<R::Error>> {
-        use ReportedState as S;
-        match read_device_status(regs)?.reported() {
-            S::DeviceHealthy | S::RunningRecoveryImage => {
-                Ok(self.end_with_outcome(SequenceOutcome::DeviceHealthy))
-            }
-            S::RecoveryMode(_) => Ok(self.advance(Phase::ReadProtCapForPush)),
-            state @ (S::BootFailure(_) | S::FatalError) => {
-                Ok(self.end_with_outcome(SequenceOutcome::DeviceFailed { state }))
-            }
-            state @ (S::StatusPending | S::DeviceError | S::RecoveryPending(_)) => Ok(
-                SequenceProgress::Waiting(SequenceWait::ReadDeviceStatus(state)),
-            ),
-        }
-    }
-
-    fn write_recovery_ctrl<R: RegisterAccess>(
-        &mut self,
-        regs: &mut R,
-        activation: RecoveryImageActivation,
-    ) -> Result<SequenceProgress, SequenceError<R::Error>> {
-        let bytes = RecoveryCtrl::agent_write(
-            self.cms,
-            RecoveryImageSelection::UseRecoveryImageFromCms,
-            activation,
-        );
-        if let Err(error) = write_register(regs, RecoveryCommand::RecoveryCtrl, &bytes) {
-            return Err(match activation {
-                RecoveryImageActivation::DoNotActivateRecoveryImage => error.into(),
-                RecoveryImageActivation::ActivateRecoveryImage => {
-                    self.end_with_error(SequenceError::RegisterAtActivation(error))
+        scratch: &mut [u8],
+    ) -> Observation<'a, R::Error> {
+        match phase {
+            Phase::ReadProtCap | Phase::ReadProtCapForPush => match read_prot_cap(regs) {
+                Ok(cap) => Observation::ProtCap(cap),
+                Err(error) => Observation::AccessFailed(error),
+            },
+            Phase::ReadDeviceStatus
+            | Phase::ConfirmRecoveryCtrl(_)
+            | Phase::WaitForRecoveryPending
+            | Phase::ActivateReadDeviceStatus => match read_device_status(regs) {
+                Ok(status) => Observation::DeviceStatus(status.reported(), status.protocol_error()),
+                Err(error) => Observation::AccessFailed(error),
+            },
+            Phase::WaitForRecoveryStatus | Phase::ActivateReadRecoveryStatus => {
+                match read_recovery_status(regs) {
+                    Ok((status, index)) => Observation::RecoveryStatus(status, index),
+                    Err(error) => Observation::AccessFailed(error),
                 }
-            });
+            }
+            Phase::WriteRecoveryCtrl(activation) => {
+                let bytes = RecoveryCtrl::agent_write(
+                    self.cms,
+                    RecoveryImageSelection::UseRecoveryImageFromCms,
+                    activation,
+                );
+                match write_register(regs, RecoveryCommand::RecoveryCtrl, &bytes) {
+                    Ok(()) => Observation::RecoveryCtrlWritten,
+                    Err(error) => Observation::AccessFailed(error),
+                }
+            }
+            Phase::SelectImage(index) => Observation::Image(self.source.image(index)),
+            Phase::PushImage => match self.push.as_mut() {
+                Some(push) => Observation::Push(push.step(regs, scratch)),
+                None => Observation::NoAccess,
+            },
+            Phase::Done(_) | Phase::EndedWithError => Observation::NoAccess,
         }
-        Ok(self.advance(Phase::ConfirmRecoveryCtrl(activation)))
-    }
-
-    fn confirm_recovery_ctrl<R: RegisterAccess>(
-        &mut self,
-        regs: &mut R,
-        activation: RecoveryImageActivation,
-    ) -> Result<SequenceProgress, SequenceError<R::Error>> {
-        let status = match read_device_status(regs) {
-            Ok(status) => status,
-            Err(error) => {
-                return Err(self.end_with_error(match activation {
-                    RecoveryImageActivation::DoNotActivateRecoveryImage => error.into(),
-                    RecoveryImageActivation::ActivateRecoveryImage => {
-                        SequenceError::RegisterAtActivation(error)
-                    }
-                }))
-            }
-        };
-        let error = status.protocol_error();
-        if error != ProtocolError::NoProtocolError {
-            return Err(self.end_with_error(SequenceError::Protocol { activation, error }));
-        }
-        use ReportedState as S;
-        let next = match activation {
-            RecoveryImageActivation::DoNotActivateRecoveryImage => Phase::WaitForRecoveryStatus,
-            RecoveryImageActivation::ActivateRecoveryImage => {
-                self.activation_count = self.activation_count.next();
-                Phase::ActivateReadRecoveryStatus
-            }
-        };
-        match status.reported() {
-            state @ (S::BootFailure(_) | S::FatalError) => {
-                Ok(self.end_with_outcome(SequenceOutcome::DeviceFailed { state }))
-            }
-            // Only the write before the first push carries
-            // `DoNotActivateRecoveryImage`, so the Recovery Agent has pushed
-            // no image yet.
-            S::DeviceHealthy | S::RunningRecoveryImage
-                if activation == RecoveryImageActivation::DoNotActivateRecoveryImage =>
-            {
-                Ok(self.end_with_outcome(SequenceOutcome::DeviceHealthy))
-            }
-            S::StatusPending
-            | S::DeviceHealthy
-            | S::DeviceError
-            | S::RecoveryMode(_)
-            | S::RecoveryPending(_)
-            | S::RunningRecoveryImage => Ok(self.advance(next)),
-        }
-    }
-
-    fn wait_for_recovery_status<R: RegisterAccess>(
-        &mut self,
-        regs: &mut R,
-    ) -> Result<SequenceProgress, SequenceError<R::Error>> {
-        match read_recovery_status(regs)? {
-            (DeviceRecoveryStatus::AwaitingRecoveryImage, index) => self.select_image(index),
-            // Before the first activation, the sequence waits on
-            // `RecoverySuccessful` and on a failure state, as `ActivationCount`
-            // describes.
-            (DeviceRecoveryStatus::RecoverySuccessful, _)
-                if self.activation_count != ActivationCount::NONE =>
-            {
-                Ok(self.end_with_outcome(SequenceOutcome::Recovered))
-            }
-            (state, image)
-                if is_failure(state) && self.activation_count != ActivationCount::NONE =>
-            {
-                Ok(self.end_with_outcome(SequenceOutcome::Failed { state, image }))
-            }
-            (state, image) => Ok(SequenceProgress::Waiting(
-                SequenceWait::WaitForRecoveryStatus { state, image },
-            )),
-        }
-    }
-
-    /// Starts the push of the image for `index`. `select_image` checks the
-    /// [`MaxActivationCount`] limit before the lookup, so a request after the
-    /// limit ends the sequence also while the [`RecoveryImageSource`] returns
-    /// [`ImageLookup::NotReady`]. While the source returns `NotReady`, the
-    /// phase stays, so the next step reads `RECOVERY_STATUS` again.
-    fn select_image<E>(
-        &mut self,
-        index: RecoveryImageIndex,
-    ) -> Result<SequenceProgress, SequenceError<E>> {
-        if self.activation_count.get() >= self.limit.get() {
-            return Err(self.end_with_error(SequenceError::ActivationLimit(index)));
-        }
-        let push = match self.source.image(index) {
-            ImageLookup::Ready(image) => {
-                FifoImagePush::new(image, self.cms, self.alignment, self.cap)
-                    .map_err(|error| SequenceError::ImageSize { index, error })
-            }
-            ImageLookup::NotReady => {
-                return Ok(SequenceProgress::Waiting(SequenceWait::ImageNotReady(
-                    index,
-                )))
-            }
-            ImageLookup::UnknownIndex => Err(SequenceError::NoImageForIndex(index)),
-        };
-        match push {
-            Ok(push) => Ok(self.advance(Phase::PushImage(push))),
-            Err(error) => Err(self.end_with_error(error)),
-        }
-    }
-
-    /// The step that returns [`FifoPushProgress::Pushed`] made the last access
-    /// of the push, so `Pushed` moves the sequence to
-    /// `WaitForRecoveryPending` and returns [`SequenceProgress::Continue`].
-    fn apply_push_step<E>(
-        &mut self,
-        result: Result<FifoPushProgress, FifoPushError<E>>,
-    ) -> Result<SequenceProgress, SequenceError<E>> {
-        match result {
-            Ok(FifoPushProgress::Continue) => Ok(SequenceProgress::Continue),
-            Ok(FifoPushProgress::ChunkWritten(entry_count)) => {
-                Ok(SequenceProgress::ChunkWritten(entry_count))
-            }
-            Ok(FifoPushProgress::Waiting(wait)) => {
-                Ok(SequenceProgress::Waiting(SequenceWait::PushImage(wait)))
-            }
-            Ok(FifoPushProgress::Pushed) => Ok(self.advance(Phase::WaitForRecoveryPending)),
-            // An earlier step returned the error that ended the push, so the
-            // sequence ends and returns `SequenceEnded` from now on.
-            Err(FifoPushError::PushFailed) => {
-                Err(self.end_with_error(SequenceError::SequenceEnded))
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    fn wait_for_recovery_pending<R: RegisterAccess>(
-        &mut self,
-        regs: &mut R,
-    ) -> Result<SequenceProgress, SequenceError<R::Error>> {
-        use ReportedState as S;
-        match read_device_status(regs)?.reported() {
-            S::RecoveryPending(_) => Ok(self.advance(Phase::WriteRecoveryCtrl(
-                RecoveryImageActivation::ActivateRecoveryImage,
-            ))),
-            state @ (S::BootFailure(_) | S::FatalError) => {
-                Ok(self.end_with_outcome(SequenceOutcome::DeviceFailed { state }))
-            }
-            state @ (S::StatusPending
-            | S::DeviceHealthy
-            | S::DeviceError
-            | S::RecoveryMode(_)
-            | S::RunningRecoveryImage) => Ok(SequenceProgress::Waiting(
-                SequenceWait::WaitForRecoveryPending(state),
-            )),
-        }
-    }
-
-    fn activate_read_recovery_status<R: RegisterAccess>(
-        &mut self,
-        regs: &mut R,
-    ) -> Result<SequenceProgress, SequenceError<R::Error>> {
-        match read_recovery_status(regs)? {
-            (DeviceRecoveryStatus::RecoverySuccessful, _) => {
-                Ok(self.end_with_outcome(SequenceOutcome::Recovered))
-            }
-            (state, image) if is_failure(state) => {
-                Ok(self.end_with_outcome(SequenceOutcome::Failed { state, image }))
-            }
-            _ => Ok(self.advance(Phase::ActivateReadDeviceStatus)),
-        }
-    }
-
-    fn activate_read_device_status<R: RegisterAccess>(
-        &mut self,
-        regs: &mut R,
-    ) -> Result<SequenceProgress, SequenceError<R::Error>> {
-        use ReportedState as S;
-        match read_device_status(regs)?.reported() {
-            S::DeviceHealthy | S::RunningRecoveryImage => {
-                Ok(self.end_with_outcome(SequenceOutcome::Recovered))
-            }
-            state @ (S::BootFailure(_) | S::FatalError) => {
-                Ok(self.end_with_outcome(SequenceOutcome::DeviceFailed { state }))
-            }
-            S::RecoveryMode(_) => Ok(self.advance(Phase::WaitForRecoveryStatus)),
-            state @ (S::StatusPending | S::DeviceError | S::RecoveryPending(_)) => {
-                let wait = SequenceWait::Activate(state);
-                Ok(self.advance_and_wait(Phase::ActivateReadRecoveryStatus, wait))
-            }
-        }
-    }
-
-    // ========================================================================
-    // Phase transitions
-    // ========================================================================
-
-    fn advance(&mut self, next: Phase<'a>) -> SequenceProgress {
-        self.phase = next;
-        SequenceProgress::Continue
-    }
-
-    /// Sets the phase to `next` and returns [`SequenceProgress::Waiting`] with
-    /// `wait`, so the step after the wait makes the access of `next`. The
-    /// other waits keep the phase and repeat the read that returned the wait.
-    fn advance_and_wait(&mut self, next: Phase<'a>, wait: SequenceWait) -> SequenceProgress {
-        self.phase = next;
-        SequenceProgress::Waiting(wait)
-    }
-
-    /// Ends the sequence with `outcome`. The current
-    /// [`RecoverySequence::step`] and every later step return
-    /// [`SequenceProgress::Done`] with `outcome`.
-    fn end_with_outcome(&mut self, outcome: SequenceOutcome) -> SequenceProgress {
-        self.phase = Phase::Done(outcome);
-        SequenceProgress::Done(outcome)
-    }
-
-    /// Ends the sequence with `error`. The current [`RecoverySequence::step`]
-    /// returns `error`, and every later step returns
-    /// [`SequenceError::SequenceEnded`].
-    fn end_with_error<E>(&mut self, error: SequenceError<E>) -> SequenceError<E> {
-        self.phase = Phase::EndedWithError;
-        error
     }
 }
 
-/// Whether `state` reports that an image failed.
 const fn is_failure(state: DeviceRecoveryStatus) -> bool {
     match state {
         DeviceRecoveryStatus::RecoveryFailed
@@ -930,6 +696,8 @@ const fn is_failure(state: DeviceRecoveryStatus) -> bool {
         | DeviceRecoveryStatus::RecoverySuccessful => false,
     }
 }
+
+mod decide;
 
 #[cfg(test)]
 mod tests;
