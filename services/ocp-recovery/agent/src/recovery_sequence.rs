@@ -11,7 +11,7 @@ use openprot_ocp_recovery_api::regs::{
 };
 use openprot_ocp_recovery_api::{Capabilities, RecoveryCommand};
 
-use self::decide::Observation;
+use self::decide::{Effect, Observation};
 use crate::register_access::write_register;
 use crate::{
     read_device_status, read_prot_cap, read_recovery_status, AgentError, FifoChunkCap,
@@ -270,11 +270,11 @@ impl<E: core::fmt::Debug + core::fmt::Display> core::error::Error for SequenceEr
 /// The access the next [`RecoverySequence::step`] makes, or the end of the
 /// sequence.
 ///
-/// Each step makes the access of the phase in `RecoverySequence::observe`,
-/// and `RecoverySequence::decide` picks what follows from the observation. Each
-/// item below opens with a
-/// result of the access and names, after the colon, what follows that
-/// result. A phase name means that the step returns
+/// `Phase::effect` names the access of each phase,
+/// `RecoverySequence::execute` makes the access, and
+/// `RecoverySequence::decide` picks what follows from the observation. Each
+/// item below opens with a result of the access and names, after the colon,
+/// what follows that result. A phase name means that the step returns
 /// `SequenceProgress::Continue` and moves to that phase. The word "waits"
 /// means that the step returns `SequenceProgress::Waiting` and keeps the
 /// phase, unless the item names a phase to move to. "`Done` with" names the
@@ -615,14 +615,14 @@ impl<'a> RecoverySequence<'a> {
         regs: &mut R,
         scratch: &mut [u8],
     ) -> Result<SequenceProgress, SequenceError<R::Error>> {
-        let phase = self.phase;
-        let observation = self.observe(phase, regs, scratch);
-        let mut transition = self.decide(phase, observation);
-        // `SelectImage` makes no register access, so the step looks up the
+        let observation = self.execute(self.phase.effect(), regs, scratch);
+        let mut transition = self.decide(self.phase, observation);
+        // `Effect::LookUpImage` reads no register, so the step looks up the
         // image in the same call, after `decide` checked the activation
         // limit.
-        if let Phase::SelectImage(_) = transition.next {
-            let observation = self.observe(transition.next, regs, scratch);
+        let effect = transition.effect();
+        if let Some(Effect::LookUpImage(_)) = effect {
+            let observation = self.execute(effect, regs, scratch);
             transition = self.decide(transition.next, observation);
         }
         self.phase = transition.next;
@@ -633,37 +633,32 @@ impl<'a> RecoverySequence<'a> {
 // The first impl block of `RecoverySequence` holds only the public functions.
 impl<'a> RecoverySequence<'a> {
     // ========================================================================
-    // Access of a phase
+    // Execution of an effect
     // ========================================================================
 
-    /// Makes the access of `phase` and returns the answer. `observe` is the
-    /// only function of the sequence that reads or writes a register or looks
-    /// up an image.
-    fn observe<R: RegisterAccess>(
+    /// Makes the access that `effect` names and returns the observation, or
+    /// `Observation::NoAccess` for `None`. `execute` is the only function of
+    /// the sequence that reads or writes a register or looks up an image.
+    fn execute<R: RegisterAccess>(
         &mut self,
-        phase: Phase,
+        effect: Option<Effect>,
         regs: &mut R,
         scratch: &mut [u8],
     ) -> Observation<'a, R::Error> {
-        match phase {
-            Phase::ReadProtCap | Phase::ReadProtCapForPush => match read_prot_cap(regs) {
+        match effect {
+            Some(Effect::ReadProtCap) => match read_prot_cap(regs) {
                 Ok(cap) => Observation::ProtCap(cap),
                 Err(error) => Observation::AccessFailed(error),
             },
-            Phase::ReadDeviceStatus
-            | Phase::ConfirmRecoveryCtrl(_)
-            | Phase::WaitForRecoveryPending
-            | Phase::ActivateReadDeviceStatus => match read_device_status(regs) {
+            Some(Effect::ReadDeviceStatus) => match read_device_status(regs) {
                 Ok(status) => Observation::DeviceStatus(status.reported(), status.protocol_error()),
                 Err(error) => Observation::AccessFailed(error),
             },
-            Phase::WaitForRecoveryStatus | Phase::ActivateReadRecoveryStatus => {
-                match read_recovery_status(regs) {
-                    Ok((status, index)) => Observation::RecoveryStatus(status, index),
-                    Err(error) => Observation::AccessFailed(error),
-                }
-            }
-            Phase::WriteRecoveryCtrl(activation) => {
+            Some(Effect::ReadRecoveryStatus) => match read_recovery_status(regs) {
+                Ok((status, index)) => Observation::RecoveryStatus(status, index),
+                Err(error) => Observation::AccessFailed(error),
+            },
+            Some(Effect::WriteRecoveryCtrl(activation)) => {
                 let bytes = RecoveryCtrl::agent_write(
                     self.cms,
                     RecoveryImageSelection::UseRecoveryImageFromCms,
@@ -674,12 +669,12 @@ impl<'a> RecoverySequence<'a> {
                     Err(error) => Observation::AccessFailed(error),
                 }
             }
-            Phase::SelectImage(index) => Observation::Image(self.source.image(index)),
-            Phase::PushImage => match self.push.as_mut() {
+            Some(Effect::LookUpImage(index)) => Observation::Image(self.source.image(index)),
+            Some(Effect::StepPush) => match self.push.as_mut() {
                 Some(push) => Observation::Push(push.step(regs, scratch)),
                 None => Observation::NoAccess,
             },
-            Phase::Done(_) | Phase::EndedWithError => Observation::NoAccess,
+            None => Observation::NoAccess,
         }
     }
 }

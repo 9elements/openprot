@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! [`RecoverySequence::decide`] with the [`Observation`] that the function
-//! takes and the [`Transition`] that the function returns.
+//! takes, the [`Transition`] that the function returns, and the [`Effect`]
+//! that names the access of each phase.
 
 use openprot_ocp_recovery_api::regs::{
     DeviceRecoveryStatus, ProtCap, ProtocolError, RecoveryImageActivation, RecoveryImageIndex,
@@ -16,8 +17,8 @@ use crate::{
     SequenceError, SequenceProgress,
 };
 
-/// The answer to the access of a phase, which `RecoverySequence::observe`
-/// makes and [`RecoverySequence::decide`] reads.
+/// The answer to the access that an [`Effect`] names, which
+/// `RecoverySequence::execute` makes and [`RecoverySequence::decide`] reads.
 pub(super) enum Observation<'a, E> {
     /// A `PROT_CAP` read that parsed.
     ProtCap(ProtCap),
@@ -40,6 +41,53 @@ pub(super) enum Observation<'a, E> {
     NoAccess,
 }
 
+/// The register read or write, the image lookup or the push step that
+/// `step` runs in a phase.
+///
+/// [`Phase::effect`] computes the effect from the phase, so the sequence
+/// stores no effect. The step result (`Continue`, `Waiting`, `Done` or an
+/// error) is part of [`Transition`] and not an effect, because `step` returns
+/// the result to the caller and the shell executes no part of the result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Effect {
+    /// Read `PROT_CAP`.
+    ReadProtCap,
+    /// Read `DEVICE_STATUS`.
+    ReadDeviceStatus,
+    /// Read `RECOVERY_STATUS`.
+    ReadRecoveryStatus,
+    /// Write `RECOVERY_CTRL` with the component memory space of the sequence,
+    /// `UseRecoveryImageFromCms` and the activation.
+    WriteRecoveryCtrl(RecoveryImageActivation),
+    /// Look up the image for the index in the image source. The lookup reads
+    /// no register, so `step` runs `LookUpImage` in the same call as the
+    /// `RECOVERY_STATUS` read before.
+    LookUpImage(RecoveryImageIndex),
+    /// Run 1 step of the stored [`FifoImagePush`].
+    StepPush,
+}
+
+impl Phase {
+    /// The effect of a step in the phase, or `None` for `Done` and
+    /// `EndedWithError`, which make no access.
+    pub(super) const fn effect(self) -> Option<Effect> {
+        match self {
+            Phase::ReadProtCap | Phase::ReadProtCapForPush => Some(Effect::ReadProtCap),
+            Phase::ReadDeviceStatus
+            | Phase::ConfirmRecoveryCtrl(_)
+            | Phase::WaitForRecoveryPending
+            | Phase::ActivateReadDeviceStatus => Some(Effect::ReadDeviceStatus),
+            Phase::WaitForRecoveryStatus | Phase::ActivateReadRecoveryStatus => {
+                Some(Effect::ReadRecoveryStatus)
+            }
+            Phase::WriteRecoveryCtrl(activation) => Some(Effect::WriteRecoveryCtrl(activation)),
+            Phase::SelectImage(index) => Some(Effect::LookUpImage(index)),
+            Phase::PushImage => Some(Effect::StepPush),
+            Phase::Done(_) | Phase::EndedWithError => None,
+        }
+    }
+}
+
 /// The phase after a step and the result that the step returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Transition<E> {
@@ -48,6 +96,12 @@ pub(super) struct Transition<E> {
 }
 
 impl<E> Transition<E> {
+    /// The effect of the next step, which [`Phase::effect`] computes from
+    /// `next`.
+    pub(super) const fn effect(&self) -> Option<Effect> {
+        self.next.effect()
+    }
+
     fn advance(next: Phase) -> Self {
         Self {
             next,
@@ -85,7 +139,7 @@ impl<E> Transition<E> {
     }
 
     /// The transition for a phase and an observation that
-    /// `RecoverySequence::observe` never pairs. The sequence ends with
+    /// `RecoverySequence::execute` never pairs. The sequence ends with
     /// `SequenceEnded`, so a bug in the shell ends the sequence and does not
     /// panic.
     fn unexpected() -> Self {
