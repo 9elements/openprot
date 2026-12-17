@@ -11,6 +11,7 @@ use openprot_ocp_recovery_api::regs::{
 };
 use openprot_ocp_recovery_api::{Capabilities, RecoveryCommand};
 
+use self::decide::{decide_device_status, decide_recovery_ctrl, Transition};
 use crate::register_access::write_register;
 use crate::{
     read_device_status, read_prot_cap, read_recovery_status, AgentError, FifoChunkCap,
@@ -394,9 +395,9 @@ impl<E: core::fmt::Debug + core::fmt::Display> core::error::Error for StepError<
 /// `EndedWithError` makes no access and returns `SequenceEnded`.
 ///
 /// `ConfirmRecoveryCtrl(ActivateRecoveryImage)` raises the activation count
-/// when the `DEVICE_STATUS` read reports no protocol error, before the step
-/// matches the reported state against the items, so the count includes the
-/// activation also where the item names `Done` with `DeviceFailed`.
+/// when `decide_recovery_ctrl` returns a transition without a protocol
+/// error, so the count includes the activation also where the transition
+/// ends the sequence with `DeviceFailed`.
 enum Phase<'a> {
     ReadProtCap,
     ReadDeviceStatus,
@@ -693,19 +694,8 @@ impl<'a> RecoverySequence<'a> {
         &mut self,
         regs: &mut R,
     ) -> Result<SequenceProgress, StepError<R::Error>> {
-        use ReportedState as S;
-        match read_device_status(regs)?.reported() {
-            S::DeviceHealthy | S::RunningRecoveryImage => {
-                Ok(self.end_with_outcome(SequenceOutcome::DeviceHealthy))
-            }
-            S::RecoveryMode(_) => Ok(self.advance(Phase::ReadProtCapForPush)),
-            state @ (S::BootFailure(_) | S::FatalError) => {
-                Ok(self.end_with_outcome(SequenceOutcome::DeviceFailed { state }))
-            }
-            state @ (S::StatusPending | S::DeviceError | S::RecoveryPending(_)) => Ok(
-                SequenceProgress::Waiting(SequenceWait::ReadDeviceStatus(state)),
-            ),
-        }
+        let status = read_device_status(regs)?;
+        Ok(self.apply(decide_device_status(status.reported())))
     }
 
     fn write_recovery_ctrl<R: RegisterAccess>(
@@ -745,37 +735,14 @@ impl<'a> RecoverySequence<'a> {
                 }))
             }
         };
-        let error = status.protocol_error();
-        if error != ProtocolError::NoProtocolError {
-            return Err(self.end_with_error(SequenceError::Protocol { activation, error }));
-        }
-        use ReportedState as S;
-        let next = match activation {
-            RecoveryImageActivation::DoNotActivateRecoveryImage => Phase::WaitForRecoveryStatus,
-            RecoveryImageActivation::ActivateRecoveryImage => {
-                self.activation_count = self.activation_count.next();
-                Phase::ActivateReadRecoveryStatus
-            }
+        let transition = match decide_recovery_ctrl(activation, &status) {
+            Ok(transition) => transition,
+            Err(error) => return Err(self.end_with_error(error)),
         };
-        match status.reported() {
-            state @ (S::BootFailure(_) | S::FatalError) => {
-                Ok(self.end_with_outcome(SequenceOutcome::DeviceFailed { state }))
-            }
-            // Only the write before the first push carries
-            // `DoNotActivateRecoveryImage`, so the Recovery Agent has pushed
-            // no image yet.
-            S::DeviceHealthy | S::RunningRecoveryImage
-                if activation == RecoveryImageActivation::DoNotActivateRecoveryImage =>
-            {
-                Ok(self.end_with_outcome(SequenceOutcome::DeviceHealthy))
-            }
-            S::StatusPending
-            | S::DeviceHealthy
-            | S::DeviceError
-            | S::RecoveryMode(_)
-            | S::RecoveryPending(_)
-            | S::RunningRecoveryImage => Ok(self.advance(next)),
+        if activation == RecoveryImageActivation::ActivateRecoveryImage {
+            self.activation_count = self.activation_count.next();
         }
+        Ok(self.apply(transition))
     }
 
     fn wait_for_recovery_status<R: RegisterAccess>(
@@ -920,6 +887,20 @@ impl<'a> RecoverySequence<'a> {
     // Phase transitions
     // ========================================================================
 
+    /// Sets the phase that `transition` names and returns the progress of
+    /// the step.
+    fn apply(&mut self, transition: Transition) -> SequenceProgress {
+        match transition {
+            Transition::ReadProtCapForPush => self.advance(Phase::ReadProtCapForPush),
+            Transition::WaitForRecoveryStatus => self.advance(Phase::WaitForRecoveryStatus),
+            Transition::ActivateReadRecoveryStatus => {
+                self.advance(Phase::ActivateReadRecoveryStatus)
+            }
+            Transition::Wait(wait) => SequenceProgress::Waiting(wait),
+            Transition::Done(outcome) => self.end_with_outcome(outcome),
+        }
+    }
+
     fn advance(&mut self, next: Phase<'a>) -> SequenceProgress {
         self.phase = next;
         SequenceProgress::Continue
@@ -964,6 +945,8 @@ const fn is_failure(state: DeviceRecoveryStatus) -> bool {
         | DeviceRecoveryStatus::RecoverySuccessful => false,
     }
 }
+
+mod decide;
 
 #[cfg(test)]
 mod tests;
