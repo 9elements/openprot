@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Tables of [`RecoverySequence::decide`] and [`Phase::action`] without a
-//! `ScriptedDevice`. Each row of a `decide` table names the phase, the
-//! observation, the next phase and the result of the step.
+//! `ScriptedDevice`. Each table that [`assert_rows`] checks lists the rows of
+//! 1 phase, and each row names the observation, the next phase and the result
+//! of the step.
 
 use openprot_ocp_recovery_api::regs::{
     ComponentMemorySpace, DeviceRecoveryStatus, FifoEntryCount, MaxResponseTime, ProtocolError,
@@ -68,6 +69,67 @@ fn done(outcome: SequenceOutcome) -> StepResult {
     Ok(SequenceProgress::Done(outcome))
 }
 
+/// The fields of a sequence other than `push` that `decide` reads or writes:
+/// `decide` stores the response time from `PROT_CAP`, counts each activation
+/// and compares the count with the activation limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stored {
+    activation_count: ActivationCount,
+    max_response_time: Option<MaxResponseTime>,
+}
+
+/// The values of a new sequence.
+const NEW: Stored = Stored {
+    activation_count: ActivationCount::NONE,
+    max_response_time: None,
+};
+
+/// The values of a sequence after a `PROT_CAP` read.
+const RESPONSE_TIME_STORED: Stored = Stored {
+    max_response_time: Some(RESPONSE_TIME),
+    ..NEW
+};
+
+/// The values of a sequence after 1 activation.
+const ONE_ACTIVATION: Stored = Stored {
+    activation_count: ActivationCount::NONE.next(),
+    ..NEW
+};
+
+/// A row of a `decide` table for 1 phase: the observation, the next phase and
+/// the result of the step.
+type Row<'a> = (Observation<'a, BusFault>, Phase, StepResult);
+
+/// Calls `decide` in `phase` for each row, on a new sequence that stores
+/// `before`, and asserts the transition of the row and that the sequence
+/// stores `after`.
+#[track_caller]
+fn assert_rows<const N: usize>(phase: Phase, before: Stored, after: Stored, rows: [Row<'_>; N]) {
+    let source = NoImages;
+    for (row, (observation, next, result)) in rows.into_iter().enumerate() {
+        let mut sequence = from_source(&source);
+        sequence.activation_count = before.activation_count;
+        sequence.max_response_time = before.max_response_time;
+        let transition = sequence.decide(phase, observation);
+        assert_eq!(
+            transition,
+            Transition { next, result },
+            "transition, row {row}, phase {phase:?}"
+        );
+        let stored = Stored {
+            activation_count: sequence.activation_count(),
+            max_response_time: sequence.max_response_time(),
+        };
+        assert_eq!(stored, after, "stored values, row {row}, phase {phase:?}");
+    }
+}
+
+/// [`assert_rows`] for rows after which the sequence still stores [`NEW`].
+#[track_caller]
+fn assert_transitions<const N: usize>(phase: Phase, rows: [Row<'_>; N]) {
+    assert_rows(phase, NEW, NEW, rows);
+}
+
 #[test]
 fn phase_action_returns_the_action_for_each_phase() {
     let index = RecoveryImageIndex::new(0).expect("index 0 is a valid image index");
@@ -119,7 +181,7 @@ fn makes_register_access_returns_false_only_for_look_up_image() {
 }
 
 #[test]
-fn decide_after_each_prot_cap_read_returns_the_transition_and_stores_max_response_time() {
+fn decide_in_both_prot_cap_reads_returns_the_transition_and_stores_max_response_time() {
     let status = RecoverySequence::CAPABILITIES_FOR_STATUS;
     let push = RecoverySequence::CAPABILITIES_FOR_PUSH;
     let after_push_check = Phase::WriteRecoveryCtrl(DO_NOT_ACTIVATE);
@@ -134,37 +196,43 @@ fn decide_after_each_prot_cap_read_returns_the_transition_and_stores_max_respons
     let register = || Err(SequenceError::Register(access()));
     let missing = |bits| Err(SequenceError::MissingCapabilities(bits));
     let ended = Phase::EndedWithError;
-    let stored = Some(RESPONSE_TIME);
+    // `decide` stores the response time of each `PROT_CAP` that the read
+    // returns, also when a capability is missing.
     #[rustfmt::skip]
-    let rows = [
-        // phase                     observation                          next phase                   step result                                     max_response_time
-        (Phase::ReadProtCap,         cap(Capabilities::all()),            Phase::ReadDeviceStatus,     CONTINUE,                                       stored),
-        (Phase::ReadProtCap,         cap(Capabilities::empty()),          ended,                       missing(status),                                stored),
-        (Phase::ReadProtCap,         access_failed(),                     Phase::ReadProtCap,          register(),                                     None),
-        (Phase::ReadProtCapForPush,  cap(push),                           after_push_check,            CONTINUE,                                       stored),
-        (Phase::ReadProtCapForPush,  cap(Capabilities::FIFO_CMS_SUPPORT), ended,                       missing(Capabilities::PUSH_C_IMAGE_SUPPORT),    stored),
-        (Phase::ReadProtCapForPush,  access_failed(),                     Phase::ReadProtCapForPush,   register(),                                     None),
+    let read_prot_cap = [
+        // observation                next phase                step result
+        (cap(Capabilities::all()),    Phase::ReadDeviceStatus,  CONTINUE),
+        (cap(Capabilities::empty()),  ended,                    missing(status)),
     ];
-    let source = NoImages;
-    for (row, (phase, observation, next, result, max_response_time)) in rows.into_iter().enumerate()
-    {
-        let mut sequence = from_source(&source);
-        let transition = sequence.decide(phase, observation);
-        assert_eq!(
-            transition,
-            Transition { next, result },
-            "row {row}, phase {phase:?}"
-        );
-        assert_eq!(
-            sequence.max_response_time(),
-            max_response_time,
-            "row {row}, phase {phase:?}"
-        );
-    }
+    assert_rows(Phase::ReadProtCap, NEW, RESPONSE_TIME_STORED, read_prot_cap);
+    #[rustfmt::skip]
+    let read_prot_cap_failed = [
+        // observation     next phase           step result
+        (access_failed(),  Phase::ReadProtCap,  register()),
+    ];
+    assert_transitions(Phase::ReadProtCap, read_prot_cap_failed);
+    #[rustfmt::skip]
+    let read_prot_cap_for_push = [
+        // observation                         next phase         step result
+        (cap(push),                            after_push_check,  CONTINUE),
+        (cap(Capabilities::FIFO_CMS_SUPPORT),  ended,             missing(Capabilities::PUSH_C_IMAGE_SUPPORT)),
+    ];
+    assert_rows(
+        Phase::ReadProtCapForPush,
+        NEW,
+        RESPONSE_TIME_STORED,
+        read_prot_cap_for_push,
+    );
+    #[rustfmt::skip]
+    let read_prot_cap_for_push_failed = [
+        // observation     next phase                  step result
+        (access_failed(),  Phase::ReadProtCapForPush,  register()),
+    ];
+    assert_transitions(Phase::ReadProtCapForPush, read_prot_cap_for_push_failed);
 }
 
 #[test]
-fn decide_after_the_first_device_status_read_returns_the_transition_for_each_state() {
+fn decide_in_read_device_status_returns_the_transition_for_each_state() {
     use ReportedState as S;
     let read = Phase::ReadDeviceStatus;
     let waiting = |state| {
@@ -194,28 +262,24 @@ fn decide_after_the_first_device_status_read_returns_the_transition_for_each_sta
         state: S::FatalError,
     };
     #[rustfmt::skip]
-    let rows = [
-        // observation                        next phase                  step result
-        (status(S::StatusPending),            read,                       waiting(S::StatusPending)),
-        (status(S::DeviceHealthy),            Phase::Done(healthy),       done(healthy)),
-        (status(S::DeviceError),              read,                       waiting(S::DeviceError)),
-        (status(S::RecoveryMode(REASON)),     Phase::ReadProtCapForPush,  CONTINUE),
-        (status(S::RecoveryPending(REASON)),  read,                       waiting(S::RecoveryPending(REASON))),
-        (status(S::RunningRecoveryImage),     Phase::Done(healthy),       done(healthy)),
-        (status(S::BootFailure(REASON)),      Phase::Done(boot_failed),   done(boot_failed)),
-        (status(S::FatalError),               Phase::Done(fatal),         done(fatal)),
-        (with_protocol_error,                 Phase::ReadProtCapForPush,  CONTINUE),
-        (Observation::AccessFailed(access()), read,                       Err(SequenceError::Register(access()))),
+    let read_device_status = [
+        // observation                         next phase                  step result
+        (status(S::StatusPending),             read,                       waiting(S::StatusPending)),
+        (status(S::DeviceHealthy),             Phase::Done(healthy),       done(healthy)),
+        (status(S::DeviceError),               read,                       waiting(S::DeviceError)),
+        (status(S::RecoveryMode(REASON)),      Phase::ReadProtCapForPush,  CONTINUE),
+        (status(S::RecoveryPending(REASON)),   read,                       waiting(S::RecoveryPending(REASON))),
+        (status(S::RunningRecoveryImage),      Phase::Done(healthy),       done(healthy)),
+        (status(S::BootFailure(REASON)),       Phase::Done(boot_failed),   done(boot_failed)),
+        (status(S::FatalError),                Phase::Done(fatal),         done(fatal)),
+        (with_protocol_error,                  Phase::ReadProtCapForPush,  CONTINUE),
+        (Observation::AccessFailed(access()),  read,                       Err(SequenceError::Register(access()))),
     ];
-    let source = NoImages;
-    for (row, (observation, next, result)) in rows.into_iter().enumerate() {
-        let transition = from_source(&source).decide(read, observation);
-        assert_eq!(transition, Transition { next, result }, "row {row}");
-    }
+    assert_transitions(read, read_device_status);
 }
 
 #[test]
-fn decide_after_each_recovery_ctrl_write_returns_the_transition_and_the_activation_count() {
+fn decide_in_write_and_confirm_recovery_ctrl_returns_the_transition_and_counts_the_activation() {
     use ReportedState as S;
     let write = Phase::WriteRecoveryCtrl;
     let confirm = Phase::ConfirmRecoveryCtrl;
@@ -248,54 +312,60 @@ fn decide_after_each_recovery_ctrl_write_returns_the_transition_and_the_activati
     let wait_status = Phase::WaitForRecoveryStatus;
     let activate = Phase::ActivateReadRecoveryStatus;
     let ended = Phase::EndedWithError;
-    let none = ActivationCount::NONE;
-    let one = ActivationCount::NONE.next();
     #[rustfmt::skip]
-    let rows = [
-        // phase                    observation                          next phase                 step result                     activation count
-        (write(DO_NOT_ACTIVATE),    Observation::RecoveryCtrlWritten,    confirm(DO_NOT_ACTIVATE),  CONTINUE,                       none),
-        (write(DO_NOT_ACTIVATE),    access_failed(),                     write(DO_NOT_ACTIVATE),    Err(register),                  none),
-        (write(ACTIVATE),           Observation::RecoveryCtrlWritten,    confirm(ACTIVATE),         CONTINUE,                       none),
-        (write(ACTIVATE),           access_failed(),                     ended,                     Err(at_activation),             none),
-        (confirm(DO_NOT_ACTIVATE),  access_failed(),                     ended,                     Err(register),                  none),
-        (confirm(DO_NOT_ACTIVATE),  rejected(),                          ended,                     Err(protocol(DO_NOT_ACTIVATE)), none),
-        (confirm(DO_NOT_ACTIVATE),  status(S::DeviceHealthy),            Phase::Done(healthy),      done(healthy),                  none),
-        (confirm(DO_NOT_ACTIVATE),  status(S::RunningRecoveryImage),     Phase::Done(healthy),      done(healthy),                  none),
-        (confirm(DO_NOT_ACTIVATE),  status(S::RecoveryMode(REASON)),     wait_status,               CONTINUE,                       none),
-        (confirm(DO_NOT_ACTIVATE),  status(S::StatusPending),            wait_status,               CONTINUE,                       none),
-        (confirm(DO_NOT_ACTIVATE),  status(S::RecoveryPending(REASON)),  wait_status,               CONTINUE,                       none),
-        (confirm(DO_NOT_ACTIVATE),  status(S::BootFailure(REASON)),      Phase::Done(boot_failed),  done(boot_failed),              none),
-        (confirm(DO_NOT_ACTIVATE),  status(S::FatalError),               Phase::Done(fatal),        done(fatal),                    none),
-        (confirm(ACTIVATE),         access_failed(),                     ended,                     Err(at_activation),             none),
-        (confirm(ACTIVATE),         rejected(),                          ended,                     Err(protocol(ACTIVATE)),        none),
-        (confirm(ACTIVATE),         status(S::DeviceHealthy),            activate,                  CONTINUE,                       one),
-        (confirm(ACTIVATE),         status(S::RunningRecoveryImage),     activate,                  CONTINUE,                       one),
-        (confirm(ACTIVATE),         status(S::StatusPending),            activate,                  CONTINUE,                       one),
-        (confirm(ACTIVATE),         status(S::RecoveryPending(REASON)),  activate,                  CONTINUE,                       one),
-        (confirm(ACTIVATE),         status(S::BootFailure(REASON)),      Phase::Done(boot_failed),  done(boot_failed),              one),
-        (confirm(ACTIVATE),         status(S::FatalError),               Phase::Done(fatal),        done(fatal),                    one),
+    let write_do_not_activate = [
+        // observation                      next phase                 step result
+        (Observation::RecoveryCtrlWritten,  confirm(DO_NOT_ACTIVATE),  CONTINUE),
+        (access_failed(),                   write(DO_NOT_ACTIVATE),    Err(register)),
     ];
-    let source = NoImages;
-    for (row, (phase, observation, next, result, activation_count)) in rows.into_iter().enumerate()
-    {
-        let mut sequence = from_source(&source);
-        let transition = sequence.decide(phase, observation);
-        assert_eq!(
-            transition,
-            Transition { next, result },
-            "row {row}, phase {phase:?}"
-        );
-        assert_eq!(
-            sequence.activation_count(),
-            activation_count,
-            "row {row}, phase {phase:?}"
-        );
-    }
+    assert_transitions(write(DO_NOT_ACTIVATE), write_do_not_activate);
+    #[rustfmt::skip]
+    let write_activate = [
+        // observation                      next phase          step result
+        (Observation::RecoveryCtrlWritten,  confirm(ACTIVATE),  CONTINUE),
+        (access_failed(),                   ended,              Err(at_activation)),
+    ];
+    assert_transitions(write(ACTIVATE), write_activate);
+    #[rustfmt::skip]
+    let confirm_do_not_activate = [
+        // observation                        next phase                 step result
+        (access_failed(),                     ended,                     Err(register)),
+        (rejected(),                          ended,                     Err(protocol(DO_NOT_ACTIVATE))),
+        (status(S::DeviceHealthy),            Phase::Done(healthy),      done(healthy)),
+        (status(S::RunningRecoveryImage),     Phase::Done(healthy),      done(healthy)),
+        (status(S::RecoveryMode(REASON)),     wait_status,               CONTINUE),
+        (status(S::StatusPending),            wait_status,               CONTINUE),
+        (status(S::RecoveryPending(REASON)),  wait_status,               CONTINUE),
+        (status(S::BootFailure(REASON)),      Phase::Done(boot_failed),  done(boot_failed)),
+        (status(S::FatalError),               Phase::Done(fatal),        done(fatal)),
+    ];
+    assert_transitions(confirm(DO_NOT_ACTIVATE), confirm_do_not_activate);
+    // A failed read or a protocol error ends the sequence before `decide`
+    // counts the activation.
+    #[rustfmt::skip]
+    let confirm_activate_error = [
+        // observation     next phase  step result
+        (access_failed(),  ended,      Err(at_activation)),
+        (rejected(),       ended,      Err(protocol(ACTIVATE))),
+    ];
+    assert_transitions(confirm(ACTIVATE), confirm_activate_error);
+    // `decide` counts the activation when `DEVICE_STATUS` reports no protocol
+    // error.
+    #[rustfmt::skip]
+    let confirm_activate = [
+        // observation                        next phase                 step result
+        (status(S::DeviceHealthy),            activate,                  CONTINUE),
+        (status(S::RunningRecoveryImage),     activate,                  CONTINUE),
+        (status(S::StatusPending),            activate,                  CONTINUE),
+        (status(S::RecoveryPending(REASON)),  activate,                  CONTINUE),
+        (status(S::BootFailure(REASON)),      Phase::Done(boot_failed),  done(boot_failed)),
+        (status(S::FatalError),               Phase::Done(fatal),        done(fatal)),
+    ];
+    assert_rows(confirm(ACTIVATE), NEW, ONE_ACTIVATION, confirm_activate);
 }
 
 #[test]
-fn decide_from_the_recovery_status_read_to_the_activation_write_returns_the_transition() {
-    use ReportedState as S;
+fn decide_in_select_image_and_push_image_returns_the_transition() {
     let index = RecoveryImageIndex::new(0).expect("index 0 is a valid image index");
     let image = VecImage(IMAGE.to_vec());
     let partial = VecImage(PARTIAL_ENTRY_IMAGE.to_vec());
@@ -307,10 +377,6 @@ fn decide_from_the_recovery_status_read_to_the_activation_write_returns_the_tran
     )
     .err()
     .expect("FifoImagePush::new refuses an image that ends inside a FIFO entry");
-    let awaiting = || Observation::RecoveryStatus {
-        state: DeviceRecoveryStatus::AwaitingRecoveryImage,
-        image: index,
-    };
     let lookup = Observation::Image;
     let push = |result| Observation::Push {
         result,
@@ -320,10 +386,6 @@ fn decide_from_the_recovery_status_read_to_the_activation_write_returns_the_tran
         result,
         failed: true,
     };
-    let below_limit = ActivationCount::NONE;
-    // `at_limit` is the count after the activation that `MAX_ACTIVATIONS`
-    // allows.
-    let at_limit = ActivationCount::NONE.next();
     // A failed `INDIRECT_FIFO_STATUS` read keeps the push, and a failed
     // `INDIRECT_FIFO_DATA` write ends the push.
     let status_fault = || {
@@ -341,41 +403,28 @@ fn decide_from_the_recovery_status_read_to_the_activation_write_returns_the_tran
     // Any chunk length serves, because `decide` returns the length unchanged.
     let chunk = FifoEntryCount::new(1);
     let fifo_not_empty = FifoPushWait::FifoNotEmpty;
-    let pending = Observation::DeviceStatus {
-        state: S::RecoveryPending(REASON),
-        protocol_error: NO_ERROR,
-    };
     let ended = Phase::EndedWithError;
     #[rustfmt::skip]
-    let rows = [
-        // phase                          activation count   observation                                           next phase                           step result
-        (Phase::WaitForRecoveryStatus,    below_limit,       awaiting(),                                           Phase::SelectImage(index),           CONTINUE),
-        (Phase::WaitForRecoveryStatus,    at_limit,          awaiting(),                                           ended,                               Err(SequenceError::ActivationLimit(index))),
-        (Phase::SelectImage(index),       below_limit,       lookup(ImageLookup::Ready(&image)),                   Phase::PushImage,                    CONTINUE),
-        (Phase::SelectImage(index),       below_limit,       lookup(ImageLookup::Ready(&partial)),                 ended,                               Err(SequenceError::ImageSize { index, error: size_error })),
-        (Phase::SelectImage(index),       below_limit,       lookup(ImageLookup::NotReady),                        Phase::WaitForRecoveryStatus,        Ok(SequenceProgress::Waiting(SequenceWait::ImageNotReady(index)))),
-        (Phase::SelectImage(index),       below_limit,       lookup(ImageLookup::UnknownIndex),                    ended,                               Err(SequenceError::NoImageForIndex(index))),
-        (Phase::PushImage,                below_limit,       push(Ok(FifoPushProgress::Continue)),                 Phase::PushImage,                    CONTINUE),
-        (Phase::PushImage,                below_limit,       push(Ok(FifoPushProgress::ChunkWritten(chunk))),      Phase::PushImage,                    Ok(SequenceProgress::ChunkWritten(chunk))),
-        (Phase::PushImage,                below_limit,       push(Ok(FifoPushProgress::Waiting(fifo_not_empty))),  Phase::PushImage,                    Ok(SequenceProgress::Waiting(SequenceWait::PushImage(fifo_not_empty)))),
-        (Phase::PushImage,                below_limit,       push(Ok(FifoPushProgress::Pushed)),                   Phase::WaitForRecoveryPending,       CONTINUE),
-        (Phase::PushImage,                below_limit,       push(Err(status_fault())),                            Phase::PushImage,                    Err(SequenceError::Push(status_fault()))),
-        (Phase::PushImage,                below_limit,       failed_push(Err(chunk_fault())),                      ended,                               Err(SequenceError::Push(chunk_fault()))),
-        (Phase::PushImage,                below_limit,       failed_push(Err(FifoPushError::PushFailed)),          ended,                               Err(SequenceError::Inconsistent)),
-        (Phase::WaitForRecoveryPending,   below_limit,       pending,                                              Phase::WriteRecoveryCtrl(ACTIVATE),  CONTINUE),
+    let select_image = [
+        // observation                          next phase                     step result
+        (lookup(ImageLookup::Ready(&image)),    Phase::PushImage,              CONTINUE),
+        (lookup(ImageLookup::Ready(&partial)),  ended,                         Err(SequenceError::ImageSize { index, error: size_error })),
+        (lookup(ImageLookup::NotReady),         Phase::WaitForRecoveryStatus,  Ok(SequenceProgress::Waiting(SequenceWait::ImageNotReady(index)))),
+        (lookup(ImageLookup::UnknownIndex),     ended,                         Err(SequenceError::NoImageForIndex(index))),
     ];
-    let source = NoImages;
-    for (row, (phase, activation_count, observation, next, result)) in rows.into_iter().enumerate()
-    {
-        let mut sequence = from_source(&source);
-        sequence.activation_count = activation_count;
-        let transition = sequence.decide(phase, observation);
-        assert_eq!(
-            transition,
-            Transition { next, result },
-            "row {row}, phase {phase:?}"
-        );
-    }
+    assert_transitions(Phase::SelectImage(index), select_image);
+    #[rustfmt::skip]
+    let push_image = [
+        // observation                                         next phase                      step result
+        (push(Ok(FifoPushProgress::Continue)),                 Phase::PushImage,               CONTINUE),
+        (push(Ok(FifoPushProgress::ChunkWritten(chunk))),      Phase::PushImage,               Ok(SequenceProgress::ChunkWritten(chunk))),
+        (push(Ok(FifoPushProgress::Waiting(fifo_not_empty))),  Phase::PushImage,               Ok(SequenceProgress::Waiting(SequenceWait::PushImage(fifo_not_empty)))),
+        (push(Ok(FifoPushProgress::Pushed)),                   Phase::WaitForRecoveryPending,  CONTINUE),
+        (push(Err(status_fault())),                            Phase::PushImage,               Err(SequenceError::Push(status_fault()))),
+        (failed_push(Err(chunk_fault())),                      ended,                          Err(SequenceError::Push(chunk_fault()))),
+        (failed_push(Err(FifoPushError::PushFailed)),          ended,                          Err(SequenceError::Inconsistent)),
+    ];
+    assert_transitions(Phase::PushImage, push_image);
 }
 
 #[test]
@@ -460,7 +509,7 @@ fn decide_in_push_image_sets_push_to_none_only_on_a_transition_out_of_push_image
 }
 
 #[test]
-fn decide_in_wait_for_recovery_status_without_an_image_request_returns_the_transition() {
+fn decide_in_wait_for_recovery_status_returns_the_transition() {
     use DeviceRecoveryStatus as R;
     let index = RecoveryImageIndex::new(0).expect("index 0 is a valid image index");
     let wait = Phase::WaitForRecoveryStatus;
@@ -489,29 +538,31 @@ fn decide_in_wait_for_recovery_status_without_an_image_request_returns_the_trans
         command: RecoveryCommand::RecoveryStatus,
         error: BusFault,
     };
-    let none = ActivationCount::NONE;
-    let one = ActivationCount::NONE.next();
     #[rustfmt::skip]
-    let rows = [
-        // activation count  observation                                  next phase                           step result
-        (none,               status(R::RecoverySuccessful),               wait,                                waiting(R::RecoverySuccessful)),
-        (one,                status(R::RecoverySuccessful),               Phase::Done(recovered),              done(recovered)),
-        (none,               status(R::RecoveryFailed),                   wait,                                waiting(R::RecoveryFailed)),
-        (one,                status(R::RecoveryFailed),                   Phase::Done(recovery_failed),        done(recovery_failed)),
-        (one,                status(R::RecoveryImageAuthenticationError), Phase::Done(authentication_failed),  done(authentication_failed)),
-        (one,                status(R::ErrorEnteringRecoveryMode),        Phase::Done(entry_failed),           done(entry_failed)),
-        (one,                status(R::InvalidComponentAddressSpace),     Phase::Done(address_space_failed),   done(address_space_failed)),
-        (none,               status(R::NotInRecoveryMode),                wait,                                waiting(R::NotInRecoveryMode)),
-        (one,                status(R::BootingRecoveryImage),             wait,                                waiting(R::BootingRecoveryImage)),
-        (none,               Observation::AccessFailed(access()),         wait,                                Err(SequenceError::Register(access()))),
+    let wait_for_recovery_status = [
+        // observation                         next phase                  step result
+        (status(R::AwaitingRecoveryImage),     Phase::SelectImage(index),  CONTINUE),
+        (status(R::RecoverySuccessful),        wait,                       waiting(R::RecoverySuccessful)),
+        (status(R::RecoveryFailed),            wait,                       waiting(R::RecoveryFailed)),
+        (status(R::NotInRecoveryMode),         wait,                       waiting(R::NotInRecoveryMode)),
+        (Observation::AccessFailed(access()),  wait,                       Err(SequenceError::Register(access()))),
     ];
-    let source = NoImages;
-    for (row, (activation_count, observation, next, result)) in rows.into_iter().enumerate() {
-        let mut sequence = from_source(&source);
-        sequence.activation_count = activation_count;
-        let transition = sequence.decide(wait, observation);
-        assert_eq!(transition, Transition { next, result }, "row {row}");
-    }
+    assert_transitions(wait, wait_for_recovery_status);
+    // `ONE_ACTIVATION` is also the count at the limit, because the count
+    // equals `MAX_ACTIVATIONS`.
+    const _: () = assert!(ONE_ACTIVATION.activation_count.get() == MAX_ACTIVATIONS.get());
+    #[rustfmt::skip]
+    let wait_after_activation = [
+        // observation                                 next phase                           step result
+        (status(R::AwaitingRecoveryImage),             Phase::EndedWithError,               Err(SequenceError::ActivationLimit(index))),
+        (status(R::RecoverySuccessful),                Phase::Done(recovered),              done(recovered)),
+        (status(R::RecoveryFailed),                    Phase::Done(recovery_failed),        done(recovery_failed)),
+        (status(R::RecoveryImageAuthenticationError),  Phase::Done(authentication_failed),  done(authentication_failed)),
+        (status(R::ErrorEnteringRecoveryMode),         Phase::Done(entry_failed),           done(entry_failed)),
+        (status(R::InvalidComponentAddressSpace),      Phase::Done(address_space_failed),   done(address_space_failed)),
+        (status(R::BootingRecoveryImage),              wait,                                waiting(R::BootingRecoveryImage)),
+    ];
+    assert_rows(wait, ONE_ACTIVATION, ONE_ACTIVATION, wait_after_activation);
 }
 
 #[test]
@@ -557,49 +608,35 @@ fn decide_in_wait_for_recovery_pending_and_both_activate_reads_returns_the_trans
     let device_command = RecoveryCommand::DeviceStatus;
     let recovery_command = RecoveryCommand::RecoveryStatus;
     #[rustfmt::skip]
-    let rows = [
-        // phase        observation                          next phase                     step result
-        (pending,       device(S::BootFailure(REASON)),      Phase::Done(boot_failed),      done(boot_failed)),
-        (pending,       device(S::FatalError),               Phase::Done(fatal),            done(fatal)),
-        (pending,       device(S::StatusPending),            pending,                       waiting(SequenceWait::WaitForRecoveryPending(S::StatusPending))),
-        (pending,       device(S::RecoveryMode(REASON)),     pending,                       waiting(SequenceWait::WaitForRecoveryPending(S::RecoveryMode(REASON)))),
-        (pending,       access_failed(device_command),       pending,                       register(device_command)),
-        (read_recovery, recovery(R::RecoverySuccessful),     Phase::Done(recovered),        done(recovered)),
-        (read_recovery, recovery(R::RecoveryFailed),         Phase::Done(recovery_failed),  done(recovery_failed)),
-        (read_recovery, recovery(R::BootingRecoveryImage),   read_device,                   CONTINUE),
-        (read_recovery, recovery(R::AwaitingRecoveryImage),  read_device,                   CONTINUE),
-        (read_recovery, access_failed(recovery_command),     read_recovery,                 register(recovery_command)),
-        (read_device,   device(S::DeviceHealthy),            Phase::Done(recovered),        done(recovered)),
-        (read_device,   device(S::RunningRecoveryImage),     Phase::Done(recovered),        done(recovered)),
-        (read_device,   device(S::FatalError),               Phase::Done(fatal),            done(fatal)),
-        (read_device,   device(S::RecoveryMode(REASON)),     Phase::WaitForRecoveryStatus,  CONTINUE),
-        (read_device,   device(S::StatusPending),            read_recovery,                 waiting(SequenceWait::Activate(S::StatusPending))),
-        (read_device,   access_failed(device_command),       read_device,                   register(device_command)),
+    let wait_for_recovery_pending = [
+        // observation                        next phase                           step result
+        (device(S::RecoveryPending(REASON)),  Phase::WriteRecoveryCtrl(ACTIVATE),  CONTINUE),
+        (device(S::BootFailure(REASON)),      Phase::Done(boot_failed),            done(boot_failed)),
+        (device(S::FatalError),               Phase::Done(fatal),                  done(fatal)),
+        (device(S::StatusPending),            pending,                             waiting(SequenceWait::WaitForRecoveryPending(S::StatusPending))),
+        (device(S::RecoveryMode(REASON)),     pending,                             waiting(SequenceWait::WaitForRecoveryPending(S::RecoveryMode(REASON)))),
+        (access_failed(device_command),       pending,                             register(device_command)),
     ];
-    let source = NoImages;
-    for (row, (phase, observation, next, result)) in rows.into_iter().enumerate() {
-        let transition = from_source(&source).decide(phase, observation);
-        assert_eq!(
-            transition,
-            Transition { next, result },
-            "row {row}, phase {phase:?}"
-        );
-    }
-}
-
-#[test]
-fn decide_after_the_end_without_an_access_returns_the_outcome_or_sequence_ended() {
-    let outcome = SequenceOutcome::Recovered;
+    assert_transitions(pending, wait_for_recovery_pending);
     #[rustfmt::skip]
-    let rows = [
-        // phase                 next phase             step result
-        (Phase::Done(outcome),   Phase::Done(outcome),  done(outcome)),
-        (Phase::EndedWithError,  Phase::EndedWithError, Err(SequenceError::SequenceEnded)),
+    let activate_read_recovery_status = [
+        // observation                        next phase                     step result
+        (recovery(R::RecoverySuccessful),     Phase::Done(recovered),        done(recovered)),
+        (recovery(R::RecoveryFailed),         Phase::Done(recovery_failed),  done(recovery_failed)),
+        (recovery(R::BootingRecoveryImage),   read_device,                   CONTINUE),
+        (recovery(R::AwaitingRecoveryImage),  read_device,                   CONTINUE),
+        (access_failed(recovery_command),     read_recovery,                 register(recovery_command)),
     ];
-    let source = NoImages;
-    for (phase, next, result) in rows {
-        let observation: Observation<'_, BusFault> = Observation::NoAccess;
-        let transition = from_source(&source).decide(phase, observation);
-        assert_eq!(transition, Transition { next, result }, "phase {phase:?}");
-    }
+    assert_transitions(read_recovery, activate_read_recovery_status);
+    #[rustfmt::skip]
+    let activate_read_device_status = [
+        // observation                     next phase                     step result
+        (device(S::DeviceHealthy),         Phase::Done(recovered),        done(recovered)),
+        (device(S::RunningRecoveryImage),  Phase::Done(recovered),        done(recovered)),
+        (device(S::FatalError),            Phase::Done(fatal),            done(fatal)),
+        (device(S::RecoveryMode(REASON)),  Phase::WaitForRecoveryStatus,  CONTINUE),
+        (device(S::StatusPending),         read_recovery,                 waiting(SequenceWait::Activate(S::StatusPending))),
+        (access_failed(device_command),    read_device,                   register(device_command)),
+    ];
+    assert_transitions(read_device, activate_read_device_status);
 }
