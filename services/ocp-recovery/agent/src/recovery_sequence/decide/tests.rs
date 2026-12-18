@@ -373,6 +373,37 @@ fn decide_in_select_image_stores_a_push_only_for_an_image_that_fifo_image_push_n
 }
 
 #[test]
+fn decide_in_push_image_sets_push_to_none_only_on_a_transition_out_of_push_image() {
+    let index = RecoveryImageIndex::new(0).expect("index 0 is a valid image index");
+    let image = VecImage(IMAGE.to_vec());
+    let access = || AgentError::Access {
+        command: RecoveryCommand::IndirectFifoData,
+        error: BusFault,
+    };
+    let source = NoImages;
+    #[rustfmt::skip]
+    let rows = [
+        // push step result                                          push stays `Some`
+        (Ok(FifoPushProgress::Continue),                             true),
+        (Ok(FifoPushProgress::Waiting(FifoPushWait::FifoNotEmpty)),  true),
+        (Err(FifoPushError::Register(access())),                     true),
+        (Ok(FifoPushProgress::Pushed),                               false),
+        (Err(FifoPushError::PushFailed),                             false),
+    ];
+    for (row, (result, kept)) in rows.into_iter().enumerate() {
+        let mut sequence = from_source(&source);
+        let lookup: Observation<'_, BusFault> = Observation::Image(ImageLookup::Ready(&image));
+        let _ = sequence.decide(Phase::SelectImage(index), lookup);
+        assert!(
+            sequence.push.is_some(),
+            "row {row}: `decide` in `SelectImage` stored no push"
+        );
+        let _ = sequence.decide(Phase::PushImage, Observation::Push(result));
+        assert_eq!(sequence.push.is_some(), kept, "row {row}");
+    }
+}
+
+#[test]
 fn decide_in_wait_for_recovery_status_without_an_image_request_returns_the_transition() {
     use DeviceRecoveryStatus as R;
     let index = RecoveryImageIndex::new(0).expect("index 0 is a valid image index");

@@ -491,8 +491,8 @@ pub struct RecoverySequence<'a> {
     phase: Phase,
     /// The push of the image that the Device requested. `push` is `Some`
     /// only in `PushImage`: `decide` sets `push` on the transition from
-    /// `SelectImage` to `PushImage`, and `step` clears `push` at the end of
-    /// each call that leaves the sequence in another phase.
+    /// `SelectImage` to `PushImage`, and sets `push` to `None` on each
+    /// transition to another phase.
     push: Option<FifoImagePush<'a>>,
     activation_count: ActivationCount,
     max_response_time: Option<MaxResponseTime>,
@@ -676,11 +676,6 @@ impl<'a> RecoverySequence<'a> {
             transition = self.decide(transition.next, observation);
         }
         self.phase = transition.next;
-        // Only `PushImage` steps the push, so `step` clears `push` in every
-        // other phase.
-        if self.phase != Phase::PushImage {
-            self.push = None;
-        }
         transition.result
     }
 }

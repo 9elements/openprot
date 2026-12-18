@@ -173,15 +173,16 @@ impl<'a> RecoverySequence<'a> {
     /// - `activation_count`, raised in
     ///   `ConfirmRecoveryCtrl(ActivateRecoveryImage)` when the `DEVICE_STATUS`
     ///   read reports no protocol error
-    /// - `push`, set in `SelectImage` when `FifoImagePush::new` takes the
-    ///   image
+    /// - `push`, which `decide` sets in `SelectImage` when
+    ///   `FifoImagePush::new` takes the image, and sets to `None` on each
+    ///   transition to a phase other than `PushImage`
     pub(super) fn decide<E>(
         &mut self,
         phase: Phase,
         observation: Observation<'a, E>,
     ) -> Transition<E> {
         use ReportedState as S;
-        match phase {
+        let transition = match phase {
             Phase::ReadProtCap => match observation {
                 Observation::ProtCap(cap) => {
                     self.check_prot_cap(cap, Self::CAPABILITIES_FOR_STATUS, Phase::ReadDeviceStatus)
@@ -415,7 +416,11 @@ impl<'a> RecoverySequence<'a> {
                 | Observation::Push(_)
                 | Observation::Image(_) => Transition::unexpected(),
             },
+        };
+        if transition.next != Phase::PushImage {
+            self.push = None;
         }
+        transition
     }
 
     // ========================================================================
