@@ -43,8 +43,7 @@ pub(super) enum Observation<'a, E> {
     Image(ImageLookup<'a>),
     /// `Done` and `EndedWithError` make no access. `execute` also returns
     /// `NoAccess` in `PushImage` when the sequence has no stored push, and
-    /// `decide` then ends the sequence as [`SequenceError::SequenceEnded`]
-    /// describes.
+    /// `decide` then ends the sequence with [`SequenceError::Inconsistent`].
     NoAccess,
 }
 
@@ -142,9 +141,9 @@ impl<E> Transition<E> {
 
     /// The transition for an observation variant that the phase does not
     /// accept, as [`RecoverySequence::decide`] lists. The sequence ends with
-    /// [`SequenceError::SequenceEnded`].
+    /// [`SequenceError::Inconsistent`].
     fn unexpected() -> Self {
-        Self::end(SequenceError::SequenceEnded)
+        Self::end(SequenceError::Inconsistent)
     }
 }
 
@@ -161,8 +160,8 @@ impl<'a> RecoverySequence<'a> {
     /// - `Push` after the push step
     /// - `NoAccess` in `Done` and `EndedWithError`
     ///
-    /// For any other variant, `decide` ends the sequence as
-    /// [`SequenceError::SequenceEnded`] describes.
+    /// For any other variant, `decide` ends the sequence with
+    /// [`SequenceError::Inconsistent`].
     ///
     /// `decide` reads the phase from the `phase` parameter and not from
     /// `self.phase`, because `step` calls `decide` a second time for
