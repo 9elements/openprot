@@ -201,9 +201,8 @@ pub enum SequenceError<E> {
     /// activation write keeps reporting `RecoveryPending`, and a new sequence
     /// waits on `RecoveryPending` and writes no `RECOVERY_CTRL`.
     RegisterAtActivation(AgentError<E>),
-    /// A step of the push failed. [`RecoverySequence::step`] returns
-    /// [`SequenceError::SequenceEnded`] in place of
-    /// [`FifoPushError::PushFailed`].
+    /// A step of the push failed. An error that ends the push, as the
+    /// [`FifoImagePush`] doc lists, also ends the sequence.
     Push(FifoPushError<E>),
     /// The Device reported a protocol error in `DEVICE_STATUS` after a
     /// `RECOVERY_CTRL` write. [`RecoverySequence::step`] returns a protocol
@@ -356,7 +355,8 @@ impl<E: core::fmt::Debug + core::fmt::Display> core::error::Error for SequenceEr
 /// `PushImage` makes the access of `FifoImagePush::step`:
 /// - `FifoPushProgress::Pushed`: `WaitForRecoveryPending`
 /// - any other `FifoPushProgress`: keeps the phase and returns the progress
-/// - `FifoPushError::PushFailed`: ends with `SequenceEnded`
+/// - `FifoPushError::PushFailed`: ends with `Inconsistent`
+/// - any other `FifoPushError` that ends the push: ends with `Push`
 /// - any other `FifoPushError`: keeps the phase and returns `Push`
 ///
 /// `WaitForRecoveryPending` reads `DEVICE_STATUS`:
@@ -644,7 +644,9 @@ impl<'a> RecoverySequence<'a> {
     /// [`SequenceError::Register`] from the `DEVICE_STATUS` read after a
     /// `RECOVERY_CTRL` write without the activation. These errors end the
     /// sequence, and every later step returns
-    /// [`SequenceError::SequenceEnded`].
+    /// [`SequenceError::SequenceEnded`]. After an error,
+    /// [`RecoverySequence::has_ended`] returns `false` only when the next step
+    /// repeats the access.
     ///
     /// After [`SequenceError::RegisterAtActivation`], the sequence cannot tell
     /// whether the Device applied the activation write, and
@@ -727,7 +729,13 @@ impl<'a> RecoverySequence<'a> {
             }
             Some(Action::LookUpImage(index)) => Observation::Image(self.source.image(index)),
             Some(Action::StepPush) => match self.push.as_mut() {
-                Some(push) => Observation::Push(push.step(regs, scratch)),
+                Some(push) => {
+                    let result = push.step(regs, scratch);
+                    Observation::Push {
+                        result,
+                        failed: push.has_failed(),
+                    }
+                }
                 None => Observation::NoAccess,
             },
             None => Observation::NoAccess,

@@ -37,8 +37,14 @@ pub(super) enum Observation<'a, E> {
     RecoveryCtrlWritten,
     /// The register read or write of the phase failed.
     AccessFailed(AgentError<E>),
-    /// The result of [`FifoImagePush::step`].
-    Push(Result<FifoPushProgress, FifoPushError<E>>),
+    /// The result of [`FifoImagePush::step`], and `failed` from
+    /// [`FifoImagePush::has_failed`] after the step. When `failed` is true,
+    /// `decide` ends the sequence at this step, so `has_ended` returns `true`
+    /// before the next step.
+    Push {
+        result: Result<FifoPushProgress, FifoPushError<E>>,
+        failed: bool,
+    },
     /// The answer of the image source to the lookup of `SelectImage`.
     Image(ImageLookup<'a>),
     /// `Done` and `EndedWithError` make no access. `execute` also returns
@@ -191,7 +197,7 @@ impl<'a> RecoverySequence<'a> {
                 Observation::DeviceStatus { .. }
                 | Observation::RecoveryStatus { .. }
                 | Observation::RecoveryCtrlWritten
-                | Observation::Push(_)
+                | Observation::Push { .. }
                 | Observation::Image(_)
                 | Observation::NoAccess => Transition::unexpected(),
             },
@@ -212,7 +218,7 @@ impl<'a> RecoverySequence<'a> {
                 Observation::ProtCap(_)
                 | Observation::RecoveryStatus { .. }
                 | Observation::RecoveryCtrlWritten
-                | Observation::Push(_)
+                | Observation::Push { .. }
                 | Observation::Image(_)
                 | Observation::NoAccess => Transition::unexpected(),
             },
@@ -226,7 +232,7 @@ impl<'a> RecoverySequence<'a> {
                 Observation::DeviceStatus { .. }
                 | Observation::RecoveryStatus { .. }
                 | Observation::RecoveryCtrlWritten
-                | Observation::Push(_)
+                | Observation::Push { .. }
                 | Observation::Image(_)
                 | Observation::NoAccess => Transition::unexpected(),
             },
@@ -245,7 +251,7 @@ impl<'a> RecoverySequence<'a> {
                 Observation::ProtCap(_)
                 | Observation::DeviceStatus { .. }
                 | Observation::RecoveryStatus { .. }
-                | Observation::Push(_)
+                | Observation::Push { .. }
                 | Observation::Image(_)
                 | Observation::NoAccess => Transition::unexpected(),
             },
@@ -263,7 +269,7 @@ impl<'a> RecoverySequence<'a> {
                 Observation::ProtCap(_)
                 | Observation::RecoveryStatus { .. }
                 | Observation::RecoveryCtrlWritten
-                | Observation::Push(_)
+                | Observation::Push { .. }
                 | Observation::Image(_)
                 | Observation::NoAccess => Transition::unexpected(),
             },
@@ -275,7 +281,7 @@ impl<'a> RecoverySequence<'a> {
                 Observation::ProtCap(_)
                 | Observation::DeviceStatus { .. }
                 | Observation::RecoveryCtrlWritten
-                | Observation::Push(_)
+                | Observation::Push { .. }
                 | Observation::Image(_)
                 | Observation::NoAccess => Transition::unexpected(),
             },
@@ -301,28 +307,41 @@ impl<'a> RecoverySequence<'a> {
                 | Observation::RecoveryStatus { .. }
                 | Observation::RecoveryCtrlWritten
                 | Observation::AccessFailed(_)
-                | Observation::Push(_)
+                | Observation::Push { .. }
                 | Observation::NoAccess => Transition::unexpected(),
             },
             Phase::PushImage => match observation {
-                Observation::Push(Ok(FifoPushProgress::Pushed)) => {
-                    Transition::advance(Phase::WaitForRecoveryPending)
-                }
-                Observation::Push(Ok(FifoPushProgress::Waiting(wait))) => {
-                    Transition::wait(phase, SequenceWait::PushImage(wait))
-                }
-                Observation::Push(Ok(FifoPushProgress::Continue)) => {
-                    Transition::stay(phase, Ok(SequenceProgress::Continue))
-                }
-                Observation::Push(Ok(FifoPushProgress::ChunkWritten(entry_count))) => {
-                    Transition::stay(phase, Ok(SequenceProgress::ChunkWritten(entry_count)))
-                }
-                // An earlier step returned the error that ended the push, so
-                // the sequence ends and returns `SequenceEnded` from now on.
-                Observation::Push(Err(FifoPushError::PushFailed)) => {
-                    Transition::end(SequenceError::SequenceEnded)
-                }
-                Observation::Push(Err(error)) => Transition::stay(phase, Err(error.into())),
+                Observation::Push {
+                    result: Ok(FifoPushProgress::Pushed),
+                    ..
+                } => Transition::advance(Phase::WaitForRecoveryPending),
+                Observation::Push {
+                    result: Ok(FifoPushProgress::Waiting(wait)),
+                    ..
+                } => Transition::wait(phase, SequenceWait::PushImage(wait)),
+                Observation::Push {
+                    result: Ok(FifoPushProgress::Continue),
+                    ..
+                } => Transition::stay(phase, Ok(SequenceProgress::Continue)),
+                Observation::Push {
+                    result: Ok(FifoPushProgress::ChunkWritten(entry_count)),
+                    ..
+                } => Transition::stay(phase, Ok(SequenceProgress::ChunkWritten(entry_count))),
+                // `decide` ends the sequence at the step that failed the push
+                // and sets `push` to `None`, so a later `PushFailed` means a
+                // bug in `RecoverySequence`.
+                Observation::Push {
+                    result: Err(FifoPushError::PushFailed),
+                    ..
+                } => Transition::unexpected(),
+                Observation::Push {
+                    result: Err(error),
+                    failed: true,
+                } => Transition::end(error.into()),
+                Observation::Push {
+                    result: Err(error),
+                    failed: false,
+                } => Transition::stay(phase, Err(error.into())),
                 Observation::ProtCap(_)
                 | Observation::DeviceStatus { .. }
                 | Observation::RecoveryStatus { .. }
@@ -351,7 +370,7 @@ impl<'a> RecoverySequence<'a> {
                 Observation::ProtCap(_)
                 | Observation::RecoveryStatus { .. }
                 | Observation::RecoveryCtrlWritten
-                | Observation::Push(_)
+                | Observation::Push { .. }
                 | Observation::Image(_)
                 | Observation::NoAccess => Transition::unexpected(),
             },
@@ -370,7 +389,7 @@ impl<'a> RecoverySequence<'a> {
                 Observation::ProtCap(_)
                 | Observation::DeviceStatus { .. }
                 | Observation::RecoveryCtrlWritten
-                | Observation::Push(_)
+                | Observation::Push { .. }
                 | Observation::Image(_)
                 | Observation::NoAccess => Transition::unexpected(),
             },
@@ -392,7 +411,7 @@ impl<'a> RecoverySequence<'a> {
                 Observation::ProtCap(_)
                 | Observation::RecoveryStatus { .. }
                 | Observation::RecoveryCtrlWritten
-                | Observation::Push(_)
+                | Observation::Push { .. }
                 | Observation::Image(_)
                 | Observation::NoAccess => Transition::unexpected(),
             },
@@ -403,7 +422,7 @@ impl<'a> RecoverySequence<'a> {
                 | Observation::RecoveryStatus { .. }
                 | Observation::RecoveryCtrlWritten
                 | Observation::AccessFailed(_)
-                | Observation::Push(_)
+                | Observation::Push { .. }
                 | Observation::Image(_) => Transition::unexpected(),
             },
             Phase::EndedWithError => match observation {
@@ -413,7 +432,7 @@ impl<'a> RecoverySequence<'a> {
                 | Observation::RecoveryStatus { .. }
                 | Observation::RecoveryCtrlWritten
                 | Observation::AccessFailed(_)
-                | Observation::Push(_)
+                | Observation::Push { .. }
                 | Observation::Image(_) => Transition::unexpected(),
             },
         };

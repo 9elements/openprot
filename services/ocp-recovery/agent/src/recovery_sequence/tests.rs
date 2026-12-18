@@ -548,10 +548,10 @@ fn max_transfer_below_fifo_size_then_the_status_read_repeats() {
     run_with(FifoChunkCap::FifoSize, max_transfer_below_fifo_size_steps());
 }
 
-#[test]
-fn chunk_write_bus_fault_ends_the_sequence_with_push_access() {
+/// The steps through the `INDIRECT_FIFO_DATA` write of the first chunk, which
+/// fails with a bus fault.
+fn until_chunk_write_fault() -> Vec<ScriptedStep> {
     let mut steps = until_request();
-    // The push up to the chunk write, which fails.
     steps.extend(push().into_iter().take_while(|(access, _)| {
         !matches!(
             access,
@@ -561,22 +561,34 @@ fn chunk_write_bus_fault_ends_the_sequence_with_push_access() {
             ))
         )
     }));
-    steps.extend([
-        (
-            Some(ExpectedRegisterAccess::BusFault(
-                RecoveryCommand::IndirectFifoData,
-            )),
-            Err(SequenceError::Push(FifoPushError::Register(
-                AgentError::Access {
-                    command: RecoveryCommand::IndirectFifoData,
-                    error: BusFault,
-                },
-            ))),
-        ),
-        (None, ended()),
-        (None, ended()),
-    ]);
+    steps.push((
+        Some(ExpectedRegisterAccess::BusFault(
+            RecoveryCommand::IndirectFifoData,
+        )),
+        Err(SequenceError::Push(FifoPushError::Register(
+            AgentError::Access {
+                command: RecoveryCommand::IndirectFifoData,
+                error: BusFault,
+            },
+        ))),
+    ));
+    steps
+}
+
+#[test]
+fn chunk_write_bus_fault_ends_the_sequence_with_push_access() {
+    let mut steps = until_chunk_write_fault();
+    steps.extend([(None, ended()), (None, ended())]);
     run(steps);
+}
+
+#[test]
+fn has_ended_returns_true_after_a_chunk_write_bus_fault() {
+    let sequence = run(until_chunk_write_fault());
+    assert!(
+        sequence.has_ended(),
+        "the failed `INDIRECT_FIFO_DATA` write ended the push and the sequence"
+    );
 }
 
 #[test]
