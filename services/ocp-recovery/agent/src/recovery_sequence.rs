@@ -178,9 +178,9 @@ pub enum SequenceWait {
     /// and leaves a deadline for the image to the caller of `step`. Each
     /// step of the wait reads only `RECOVERY_STATUS`, so a failure that only
     /// `DEVICE_STATUS` shows keeps the sequence waiting, as
-    /// [`SequenceOutcome::DeviceFailed`] describes. When the next step reads
-    /// an image request in `RECOVERY_STATUS`, the step makes the lookup again
-    /// in the same call.
+    /// [`SequenceOutcome::DeviceFailed`] describes. The next step reads
+    /// `RECOVERY_STATUS`, and when the Device still requests an image, the
+    /// same `step` call makes the lookup again.
     ///
     /// [`ImageLookup::NotReady`]: crate::ImageLookup::NotReady
     ImageNotReady(RecoveryImageIndex),
@@ -451,10 +451,11 @@ enum Phase {
 /// steps until a step returns [`SequenceProgress::Done`]. The function `run`
 /// in the example returns `Ok(Some(outcome))` when a step ends the sequence,
 /// `Err` with the first error that `step` returns, or `Ok(None)` when
-/// `MAX_STEP_COUNT` steps did not end the sequence. After an error that does
-/// not end the sequence, the caller calls `run` again, and `step` repeats the
-/// access that failed. After an error that ends the sequence, every later
-/// `step` returns [`SequenceError::SequenceEnded`].
+/// `MAX_STEP_COUNT` steps did not end the sequence. After an error, the
+/// caller of `run` calls [`RecoverySequence::has_ended`]. When `has_ended`
+/// returns `false`, the caller calls `run` again, and `step` repeats the
+/// access that failed. When `has_ended` returns `true`, every later `step`
+/// returns [`SequenceError::SequenceEnded`].
 ///
 /// ```
 /// # use openprot_ocp_recovery_agent::{
