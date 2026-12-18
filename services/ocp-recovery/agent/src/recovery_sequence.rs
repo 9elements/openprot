@@ -580,6 +580,13 @@ impl<'a> RecoverySequence<'a> {
         self.max_response_time
     }
 
+    /// `true` after a step returned [`SequenceProgress::Done`] or an error
+    /// that ended the sequence. Every later step then makes no register
+    /// access and returns the same `Done` or [`SequenceError::SequenceEnded`].
+    pub fn has_ended(&self) -> bool {
+        matches!(self.phase, Phase::Done(_) | Phase::EndedWithError)
+    }
+
     // ========================================================================
     // Step
     // ========================================================================
