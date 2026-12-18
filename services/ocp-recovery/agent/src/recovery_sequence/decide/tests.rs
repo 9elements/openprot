@@ -96,6 +96,29 @@ fn phase_action_returns_the_action_for_each_phase() {
 }
 
 #[test]
+fn makes_register_access_returns_false_only_for_look_up_image() {
+    let index = RecoveryImageIndex::new(0).expect("index 0 is a valid image index");
+    #[rustfmt::skip]
+    let rows = [
+        // action                                     makes register access
+        (Action::ReadProtCap,                         true),
+        (Action::ReadDeviceStatus,                    true),
+        (Action::ReadRecoveryStatus,                  true),
+        (Action::WriteRecoveryCtrl(DO_NOT_ACTIVATE),  true),
+        (Action::WriteRecoveryCtrl(ACTIVATE),         true),
+        (Action::LookUpImage(index),                  false),
+        (Action::StepPush,                            true),
+    ];
+    for (action, makes_access) in rows {
+        assert_eq!(
+            action.makes_register_access(),
+            makes_access,
+            "action {action:?}"
+        );
+    }
+}
+
+#[test]
 fn decide_after_each_prot_cap_read_returns_the_transition_and_stores_max_response_time() {
     let status = RecoverySequence::CAPABILITIES_FOR_STATUS;
     let push = RecoverySequence::CAPABILITIES_FOR_PUSH;

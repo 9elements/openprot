@@ -74,6 +74,27 @@ pub(super) enum Action {
     StepPush,
 }
 
+impl Action {
+    /// Whether `execute` can read or write a register for the action. `step`
+    /// makes at most 1 such access per call.
+    ///
+    /// `makes_register_access` returns `true` for `StepPush`, because
+    /// [`FifoImagePush::step`] makes 1 access per call until the push ends.
+    /// After the push ends, or without a stored push, `execute` makes no
+    /// access for `StepPush`.
+    #[must_use]
+    pub(super) const fn makes_register_access(self) -> bool {
+        match self {
+            Action::LookUpImage(_) => false,
+            Action::ReadProtCap
+            | Action::ReadDeviceStatus
+            | Action::ReadRecoveryStatus
+            | Action::WriteRecoveryCtrl(_)
+            | Action::StepPush => true,
+        }
+    }
+}
+
 impl Phase {
     /// The action of a step in the phase, or `None` for `Done` and
     /// `EndedWithError`, which make no access.

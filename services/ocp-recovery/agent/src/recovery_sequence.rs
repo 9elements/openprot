@@ -416,11 +416,10 @@ enum Phase {
     /// `DEVICE_STATUS` changes to `FatalError` or `BootFailure`.
     WaitForRecoveryStatus,
     /// The lookup of the image at the index that `RECOVERY_STATUS` requests.
-    /// `step` makes at most 1 register access per call and the lookup makes
-    /// none, so `step` makes the lookup in the same call as the
-    /// `RECOVERY_STATUS` read and keeps the limit of 1 access per call. No
-    /// step returns with `SelectImage` as the phase. The phase lets `decide`
-    /// check the activation limit before the lookup, as
+    /// [`Action::makes_register_access`] returns `false` for the lookup, so
+    /// [`RecoverySequence::step`] makes the lookup in the same call as the
+    /// `RECOVERY_STATUS` read. No step returns with `SelectImage` as the phase.
+    /// The phase lets `decide` check the activation limit before the lookup, as
     /// `RecoveryImageSource::image` describes, and keeps the call into the
     /// image source in `execute`.
     SelectImage(RecoveryImageIndex),
@@ -671,11 +670,14 @@ impl<'a> RecoverySequence<'a> {
     ) -> Result<SequenceProgress, SequenceError<R::Error>> {
         let observation = self.execute(self.phase.action(), regs, scratch);
         let mut transition = self.decide(self.phase, observation);
-        // `Phase::SelectImage` describes why the lookup runs in the same
-        // call, after `decide` checked the activation limit.
-        let action = transition.next.action();
-        if let Some(Action::LookUpImage(_)) = action {
-            let observation = self.execute(action, regs, scratch);
+        // `step` makes at most 1 register access per call. The image lookup
+        // makes none, so the lookup runs in the same call as the
+        // `RECOVERY_STATUS` read that returns the image index the Device
+        // requests.
+        if let Some(action) = transition.next.action()
+            && !action.makes_register_access()
+        {
+            let observation = self.execute(Some(action), regs, scratch);
             transition = self.decide(transition.next, observation);
         }
         self.phase = transition.next;
