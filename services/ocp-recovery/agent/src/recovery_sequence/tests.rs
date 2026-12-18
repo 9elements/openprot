@@ -722,6 +722,7 @@ fn a_push_step_without_a_stored_push_returns_inconsistent_then_sequence_ended() 
         Err(SequenceError::Inconsistent),
         "the push step without a stored push"
     );
+    assert!(sequence.has_ended(), "`Inconsistent` ended the sequence");
     assert_eq!(
         sequence.step(&mut device, &mut scratch),
         ended(),

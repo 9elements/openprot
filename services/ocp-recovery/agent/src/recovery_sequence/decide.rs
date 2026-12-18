@@ -145,10 +145,10 @@ impl<E> Transition<E> {
         }
     }
 
-    /// The transition for an observation variant that the phase does not
-    /// accept, as [`RecoverySequence::decide`] lists. The sequence ends with
-    /// [`SequenceError::Inconsistent`].
-    fn unexpected() -> Self {
+    /// The transition for an observation that the phase cannot produce, as
+    /// the [`RecoverySequence::decide`] doc and the [`Phase`] doc list. The
+    /// sequence ends with [`SequenceError::Inconsistent`].
+    fn inconsistent() -> Self {
         Self::end(SequenceError::Inconsistent)
     }
 }
@@ -199,7 +199,7 @@ impl<'a> RecoverySequence<'a> {
                 | Observation::RecoveryCtrlWritten
                 | Observation::Push { .. }
                 | Observation::Image(_)
-                | Observation::NoAccess => Transition::unexpected(),
+                | Observation::NoAccess => Transition::inconsistent(),
             },
             Phase::ReadDeviceStatus => match observation {
                 Observation::DeviceStatus { state, .. } => match state {
@@ -220,7 +220,7 @@ impl<'a> RecoverySequence<'a> {
                 | Observation::RecoveryCtrlWritten
                 | Observation::Push { .. }
                 | Observation::Image(_)
-                | Observation::NoAccess => Transition::unexpected(),
+                | Observation::NoAccess => Transition::inconsistent(),
             },
             Phase::ReadProtCapForPush => match observation {
                 Observation::ProtCap(cap) => self.check_prot_cap(
@@ -234,7 +234,7 @@ impl<'a> RecoverySequence<'a> {
                 | Observation::RecoveryCtrlWritten
                 | Observation::Push { .. }
                 | Observation::Image(_)
-                | Observation::NoAccess => Transition::unexpected(),
+                | Observation::NoAccess => Transition::inconsistent(),
             },
             Phase::WriteRecoveryCtrl(activation) => match observation {
                 Observation::RecoveryCtrlWritten => {
@@ -253,7 +253,7 @@ impl<'a> RecoverySequence<'a> {
                 | Observation::RecoveryStatus { .. }
                 | Observation::Push { .. }
                 | Observation::Image(_)
-                | Observation::NoAccess => Transition::unexpected(),
+                | Observation::NoAccess => Transition::inconsistent(),
             },
             Phase::ConfirmRecoveryCtrl(activation) => match observation {
                 Observation::DeviceStatus {
@@ -271,7 +271,7 @@ impl<'a> RecoverySequence<'a> {
                 | Observation::RecoveryCtrlWritten
                 | Observation::Push { .. }
                 | Observation::Image(_)
-                | Observation::NoAccess => Transition::unexpected(),
+                | Observation::NoAccess => Transition::inconsistent(),
             },
             Phase::WaitForRecoveryStatus => match observation {
                 Observation::RecoveryStatus { state, image } => {
@@ -283,7 +283,7 @@ impl<'a> RecoverySequence<'a> {
                 | Observation::RecoveryCtrlWritten
                 | Observation::Push { .. }
                 | Observation::Image(_)
-                | Observation::NoAccess => Transition::unexpected(),
+                | Observation::NoAccess => Transition::inconsistent(),
             },
             Phase::SelectImage(index) => match observation {
                 Observation::Image(ImageLookup::Ready(image)) => {
@@ -308,7 +308,7 @@ impl<'a> RecoverySequence<'a> {
                 | Observation::RecoveryCtrlWritten
                 | Observation::AccessFailed(_)
                 | Observation::Push { .. }
-                | Observation::NoAccess => Transition::unexpected(),
+                | Observation::NoAccess => Transition::inconsistent(),
             },
             Phase::PushImage => match observation {
                 Observation::Push {
@@ -333,7 +333,7 @@ impl<'a> RecoverySequence<'a> {
                 Observation::Push {
                     result: Err(FifoPushError::PushFailed),
                     ..
-                } => Transition::unexpected(),
+                } => Transition::inconsistent(),
                 Observation::Push {
                     result: Err(error),
                     failed: true,
@@ -348,7 +348,7 @@ impl<'a> RecoverySequence<'a> {
                 | Observation::RecoveryCtrlWritten
                 | Observation::AccessFailed(_)
                 | Observation::Image(_)
-                | Observation::NoAccess => Transition::unexpected(),
+                | Observation::NoAccess => Transition::inconsistent(),
             },
             Phase::WaitForRecoveryPending => match observation {
                 Observation::DeviceStatus { state, .. } => match state {
@@ -372,7 +372,7 @@ impl<'a> RecoverySequence<'a> {
                 | Observation::RecoveryCtrlWritten
                 | Observation::Push { .. }
                 | Observation::Image(_)
-                | Observation::NoAccess => Transition::unexpected(),
+                | Observation::NoAccess => Transition::inconsistent(),
             },
             Phase::ActivateReadRecoveryStatus => match observation {
                 Observation::RecoveryStatus {
@@ -391,7 +391,7 @@ impl<'a> RecoverySequence<'a> {
                 | Observation::RecoveryCtrlWritten
                 | Observation::Push { .. }
                 | Observation::Image(_)
-                | Observation::NoAccess => Transition::unexpected(),
+                | Observation::NoAccess => Transition::inconsistent(),
             },
             Phase::ActivateReadDeviceStatus => match observation {
                 Observation::DeviceStatus { state, .. } => match state {
@@ -413,7 +413,7 @@ impl<'a> RecoverySequence<'a> {
                 | Observation::RecoveryCtrlWritten
                 | Observation::Push { .. }
                 | Observation::Image(_)
-                | Observation::NoAccess => Transition::unexpected(),
+                | Observation::NoAccess => Transition::inconsistent(),
             },
             Phase::Done(outcome) => match observation {
                 Observation::NoAccess => Transition::done(outcome),
@@ -423,7 +423,7 @@ impl<'a> RecoverySequence<'a> {
                 | Observation::RecoveryCtrlWritten
                 | Observation::AccessFailed(_)
                 | Observation::Push { .. }
-                | Observation::Image(_) => Transition::unexpected(),
+                | Observation::Image(_) => Transition::inconsistent(),
             },
             Phase::EndedWithError => match observation {
                 Observation::NoAccess => Transition::end(SequenceError::SequenceEnded),
@@ -433,7 +433,7 @@ impl<'a> RecoverySequence<'a> {
                 | Observation::RecoveryCtrlWritten
                 | Observation::AccessFailed(_)
                 | Observation::Push { .. }
-                | Observation::Image(_) => Transition::unexpected(),
+                | Observation::Image(_) => Transition::inconsistent(),
             },
         };
         if transition.next != Phase::PushImage {
